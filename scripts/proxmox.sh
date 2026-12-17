@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 die(){ echo "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'Use the Proxmox root console'
-for c in pveversion pvesh pct pveam pvesm ssh-keygen ip; do command -v "$c" >/dev/null || die "Missing $c"; done
+for c in pveversion pvesh pct pveam pvesm ssh-keygen ip python3; do command -v "$c" >/dev/null || die "Missing $c"; done
 readonly ram_gib=96 disk_gib=320 cores=16
 readonly required_kib=$((disk_gib * 1024 * 1024))
 mode=${1:-plan}
@@ -87,9 +87,20 @@ if [[ $mode == create ]]; then
   echo "$token" > "$state/$id/token"
 fi
 token=$(cat "$state/$id/token")
-cfg=$(pct config "$id")
-grep -Fxq "description: PolyStrataLXC-$token" <<<"$cfg" || die 'Guest identity mismatch'
-grep -Fxq 'unprivileged: 1' <<<"$cfg" || die 'Unexpected guest type'
+[[ $token =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "Invalid receipt for CT $id"
+# Read structured fields instead of matching the human-readable pct output.
+cfg=$(pvesh get "/nodes/$(hostname -s)/lxc/$id/config" --output-format json)
+python3 -c '
+import json,sys
+cfg=json.load(sys.stdin)
+ct,token=sys.argv[1:]
+if str(cfg.get("description","")).strip() != "PolyStrataLXC-"+token:
+    sys.exit("Guest identity mismatch for CT "+ct+". Check the Proxmox Notes against the saved receipt. No changes made by resume.")
+if cfg.get("hostname") != "polystrata-"+ct:
+    sys.exit("Unexpected hostname for CT "+ct)
+if str(cfg.get("unprivileged")) not in ("1","True"):
+    sys.exit("Expected an unprivileged guest")
+' "$id" "$token" <<<"$cfg"
 echo "If interrupted, retry with CTID=$id RENDER=$node BRIDGE=$bridge bash $0 resume"
 if [[ $(pct status "$id") == 'status: stopped' ]]; then pct start "$id"; fi
 addr=''
