@@ -54,6 +54,7 @@ exit 0
         assert low.returncode!=0 and 'at least 320 GiB' in low.stderr
     assert run('plan',FREE='335544320').returncode==0
     assert run('create',BUSY='yes').returncode!=0
+    assert run('create',APT_CACHER_NG='192.0.2.20:70000').returncode!=0
     assert 'pct create' not in (root/'log').read_text()
     assert run('create',BREAK='yes',FREE='335544320').returncode!=0
     starts=(root/'log').read_text().count('pct start')
@@ -61,9 +62,19 @@ exit 0
     for bad in (dict(SUFFIX='oops'),dict(UNPRIV='0'),dict(HOST_TEST='wrong')):
         assert run('resume',**bad).returncode!=0
     assert (root/'log').read_text().count('pct start')==starts
-    r=run('resume',FREE='100')
+    r=run('resume',FREE='100',APT_CACHER_NG='192.0.2.20')
     assert r.returncode==0 and 'bash psx pair 192.0.2.5 ssh-ed25519' in r.stdout,(r.stdout,r.stderr)
     log=(root/'log').read_text()
+    assert log.index('http://192.0.2.20:3142/') < log.rindex('apt-get -o')
+    assert run('resume').returncode==0
+    assert (root/'log').read_text().count('http://192.0.2.20:3142/')==2
+    assert run('resume',APT_CACHER_NG='off').returncode==0
+    assert 'rm -f /etc/apt/apt.conf.d/90polystratalxc-cache' in (root/'log').read_text()
+    fragment=s.split("  run bash -ec '",1)[1].split("' _ ",1)[0]
+    fragment=fragment.replace('/etc/apt/apt.conf.d/90polystratalxc-cache',d+'/apt.conf')
+    apt=subprocess.run(['bash','-ec',fragment,'_','http://192.0.2.20:3142/'],
+                       env=dict(os.environ,APT_CONFIG=d+'/apt.conf'),capture_output=True,text=True,check=True)
+    assert "HTTP='http://192.0.2.20:3142/'" in apt.stdout and "HTTPS='DIRECT'" in apt.stdout
     assert log.count('pct create')==1 and '--timezone Australia/Hobart' in log
     assert '--unprivileged 1' in log and 'pct destroy' not in log
     assert '--cores 16 --memory 98304 --swap 0 --rootfs fast:320' in log
