@@ -1,0 +1,56 @@
+# PolyStrataLXC
+
+Run Qwen4-35B-A3B on an RX 5700 XT and EPYC 7302. OMP operates the guest from agentic. The Proxmox console owns provisioning and recovery.
+
+**Status • kickoff, 17 December 2026.** Local simulation passed. The first real guest, Linux HIP inference, Cloudroom and LAN service still need validation. [Project overview](PolyStrataLXC_Overview.pdf) · [Plan](docs/PLAN.md) · [Operations](docs/OPERATIONS.md) · [Evidence](docs/EVIDENCE.md)
+
+## 1. On agentic, as the account running OMP
+
+```bash
+git clone https://github.com/Geeboh/PolyStrataLXC.git /code/PolyStrataLXC
+cd /code/PolyStrataLXC
+bash psx key
+```
+
+Use the existing checkout if present. Copy the single public line beginning with `ssh-ed25519`. The unattended key stays under this account's ~/.ssh/polystratalxc with mode 0600. Anyone who can read the private key can administer the new guest. Never paste it into OMP, a chat or GitHub.
+
+## 2. On the actual Proxmox node with the Radeon, as root
+
+Use a trusted management network with DHCP and reachability from agentic. This requires current PVE with native devN support, Ubuntu 24.04 templates, /dev/kfd, amdgpu and a Linux bridge. Check free memory and select fast storage. The default cache is local. Use a different filename if /root/psx-proxmox.sh already exists.
+
+```bash
+curl -fSL https://raw.githubusercontent.com/Geeboh/PolyStrataLXC/main/scripts/proxmox.sh -o /root/psx-proxmox.sh
+less /root/psx-proxmox.sh
+bash /root/psx-proxmox.sh plan
+bash /root/psx-proxmox.sh create
+```
+
+Choose a storage name, paste the public line, confirm the CT number. Defaults are a fresh cluster ID, vmbr0, 16 logical CPUs, 64 GiB RAM, no swap, 160 GiB disk, Australia/Hobart and manual boot. Override with environment variables if needed, e.g. `BRIDGE=vmbr1 CACHE=local STORAGE=fast RENDER=/dev/dri/renderD129 bash /root/psx-proxmox.sh create`. Never reuse an occupied CT. The script shares the render node and KFD, leaves the host driver alone and starts only the new guest.
+
+## 3. Back on agentic
+
+Run the complete `bash psx pair ...` command printed by your trusted Proxmox console from /code/PolyStrataLXC. This pins the guest's public host key before the first connection. Reserve the DHCP address. Then run
+
+```bash
+# For the kit tests and final connector, ensure python3-yaml is installed on agentic.
+bash psx doctor
+omp
+```
+
+Give OMP this first prompt.
+
+> Read AGENTS.md and prompts/00-KICKOFF.md. Execute the staged bring-up in this checkout and the paired guest. Continue through the available validation steps. Report what actually ran, measured results, blockers and the next exact action.
+
+## Guest lifecycle from agentic
+
+| Command | Effect |
+|---|---|
+| `bash psx install` | Stage latest stable upstream and Qwen4 UD-IQ4_XS as inference. Allows large downloads. |
+| `bash psx update` | Stage a new stable revision while stopped. Retain the previous revision. |
+| `bash psx uninstall` | Disable and remove the managed unit and detach the launcher. Preserve the guest, versions, models, access and evidence. |
+
+Use `bash psx start` to enable and start the service after checking bind settings. Use `bash psx stop` before changing versions. Run `bash psx benchmark` when the loopback API is ready. See [recovery and access removal](docs/OPERATIONS.md). No public installer or validated runtime release is claimed.
+
+## Final step • OMP on agentic
+
+After working local inference, OMP follows [the connection procedure](prompts/03-OMP.md). The kit sets up an authenticated LAN endpoint and registers a selectable provider. Future OMP shells need `source /code/PolyStrataLXC/scripts/omp-env.sh` before launching OMP. No change to the default model. The connection test needs Python 3 with PyYAML on agentic.

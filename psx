@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+d="$HOME/.ssh/polystratalxc"
+k="$d/omp"
+fail(){ echo "$*" >&2; exit 1; }
+session(){
+  ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o HostKeyAlias=polystratalxc -o GlobalKnownHostsFile=/dev/null \
+    -o UserKnownHostsFile="$1" -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
+    -i "$k" "root@$2" "${@:3}"
+}
+case ${1:-help} in
+ key)
+  mkdir -p "$d"
+  chmod 700 "$d"
+  if [[ ! -e $k ]]; then
+    [[ ! -f $d/peer ]] || fail 'Existing pairing has lost its key. Recover or rotate explicitly.'
+    ssh-keygen -q -t ed25519 -N '' -C omp-polystratalxc -f "$k"
+  fi
+  chmod 600 "$k"
+  ssh-keygen -y -P '' -f "$k"
+  ;;
+ pair)
+  [[ -f $k ]] || fail 'Run bash psx key first'
+  [[ $# == 4 && $2 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && $3 == ssh-ed25519 && $4 =~ ^[A-Za-z0-9+/]{68}$ ]] || fail 'Use the pair command from the Proxmox console'
+  python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$2"
+  temp=$(mktemp "$d/peer.XXXXXX")
+  trap 'rm -f "$temp"' EXIT
+  echo "polystratalxc $3 $4 $2" > "$temp"
+  ssh-keygen -lf "$temp"
+  if [[ -e $d/peer ]]; then
+    [[ $(cut -d' ' -f1-3 "$d/peer") == "polystratalxc $3 $4" ]] || fail 'Host key changed. Verify in the Proxmox console before retiring the old pin.'
+  fi
+  session "$temp" "$2" 'test "$(id -u)" = 0 && hostname && test -f /etc/polystratalxc-id'
+  mv "$temp" "$d/peer"
+  echo 'Paired. Run bash psx doctor'
+  ;;
+ ssh|doctor|install|update|uninstall|start|stop|rollback|benchmark|baseline)
+  [[ -s $d/peer ]] || fail 'Pair first using the command from Proxmox'
+  ip=$(awk 'NR==1{print $4}' "$d/peer")
+  op=$1; shift
+  case $op in
+    ssh) session "$d/peer" "$ip" "$@" ;;
+    benchmark) session "$d/peer" "$ip" 'python3 -' < scripts/benchmark.py ;;
+    *) session "$d/peer" "$ip" "bash -s -- $op" < scripts/guest.sh ;;
+  esac ;;
+ *) echo 'bash psx key | pair IP TYPE KEY | doctor | install | update | uninstall | start | stop | rollback | baseline | benchmark | ssh [command]' ;;
+esac

@@ -1,0 +1,5 @@
+# Delivery
+
+Use a trusted LAN address and authorised client subnet only after they are known. Keep the backend local behind an authenticated TLS proxy if native access controls are inadequate. No SSH tunnel and no Internet exposure. Validate a real request from agentic, reject an unauthenticated request and verify a guest service restart. Preserve default routing. Finish with prompts/03-OMP.md after the local model works. The LAN script provides the restricted endpoint and connects the provider. Hold LAN activation if the network boundary is unknown.
+
+Record the working revision, model digest, driver/runtime, context, timings and command to restore the last known good version. During normal lifecycle testing use a disposable sentinel outside the release tree. Verify repeat install, update, rollback, uninstall and retained-state readback where possible. Never destroy the operator's working deployment for a test. Update docs/EVIDENCE.md and docs/PLAN.md with sanitised results. Regenerate the PDF with python3 docs/overview.py. Report any missing evidence plainly.
