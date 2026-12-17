@@ -74,7 +74,9 @@ mkdir -p -m 700 "$state"
 exec 9>"$state/.$id.lock"
 flock -n 9 || die "Another setup is using CT $id"
 [[ ! -L $state/$id ]] || die 'Unexpected receipt symlink'
-run(){ pct exec "$id" -- "$@"; }
+# Match the Ubuntu lab bootstrap while keeping the host receipt under umask 077.
+guest_pct(){ (umask 022; exec 9>&-; exec pct "$@"); }
+run(){ guest_pct exec "$id" -- "$@"; }
 if [[ $mode == create ]]; then
   [[ -n $store ]] || read -rp 'Root disk storage name from the table above: ' store
   [[ $store =~ ^[a-zA-Z0-9_.-]+$ && $cache =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'Invalid storage name'
@@ -113,8 +115,8 @@ if [[ $mode == create ]]; then
   echo "$token" > "$state/$id/token"
   if [[ -n $proxy ]]; then printf '%s\n' "$proxy" > "$state/$id/apt-cache"; fi
   progress "Creating CT $id on $store with nesting enabled"
-  pct create "$id" "$cache:vztmpl/$template" --hostname "polystrata-$id" \
-    --features nesting=1 \
+  guest_pct create "$id" "$cache:vztmpl/$template" --hostname "polystrata-$id" \
+    --ostype ubuntu --features nesting=1 --start 1 \
     --timezone Australia/Hobart --unprivileged 1 --cores "$cores" --memory "$((ram_gib * 1024))" --swap 0 --rootfs "$store:$disk_gib" \
     --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0 \
     --description "PolyStrataLXC-$token" --dev0 "path=/dev/kfd,gid=44,mode=0660" \
@@ -140,7 +142,7 @@ if "nesting=1" not in parts:
     print(",".join([p for p in parts if not p.startswith("nesting=")]+["nesting=1"]))
 ' "$id" "$token" <<<"$cfg")
 if [[ -n $features ]]; then
-  pct set "$id" --features "$features"
+  guest_pct set "$id" --features "$features"
   echo "Configured CT $id with $features"
   if [[ $(pct status "$id") == 'status: running' ]]; then
     echo "Restart CT $id when convenient for nesting to take effect. No automatic restart."
@@ -158,19 +160,89 @@ fi
 echo "If interrupted, retry with CTID=$id RENDER=$node BRIDGE=$bridge bash $0 resume"
 if [[ $(pct status "$id") == 'status: stopped' ]]; then
   progress "Starting CT $id"
-  pct start "$id"
+  guest_pct start "$id"
 fi
+# This payload runs only inside the verified guest. No extra packages required.
+repair_eth0=$(cat <<'GUEST_NETWORK'
+set -eu
+export LC_ALL=C
+ip link show dev eth0 >/dev/null
+ip link set dev eth0 up
+ip -br link show dev eth0
+if systemctl is-active --quiet NetworkManager && command -v nmcli >/dev/null &&
+    nmcli -g GENERAL.STATE device show eth0 | grep -Eq '^[1-9][0-9]'; then
+  echo "DHCP manager: NetworkManager"
+  timeout 15 nmcli --wait 10 device connect eth0
+elif command -v ifquery >/dev/null && ifquery --list | grep -Fxq eth0 &&
+     ! systemctl is-active --quiet systemd-networkd; then
+  echo "DHCP manager: ifupdown"
+  systemctl enable networking.service
+  timeout 20 ifup eth0
+else
+  echo "DHCP manager: systemd-networkd"
+  systemctl enable systemd-networkd.service
+  timeout 15 systemctl start systemd-networkd.service
+  # PVE writes eth0.network on Ubuntu. Give it priority over our last-resort profile.
+  if [[ ! -s /etc/systemd/network/eth0.network ]] &&
+     ! networkctl --no-pager status eth0 2>/dev/null | grep -Eq 'Network File: +/'; then
+    fallback=/etc/systemd/network/zz-polystratalxc-eth0.network
+    if [[ ! -e $fallback && ! -L $fallback ]]; then
+      echo "No matching networkd profile. Installing low-priority DHCP fallback for eth0."
+      install -d -m 755 /etc/systemd/network
+      printf '%s\n' '[Match]' 'Name=eth0' '[Network]' 'DHCP=ipv4' '[DHCPv4]' 'ClientIdentifier=mac' > "$fallback"
+      chmod 644 "$fallback"
+    fi
+  fi
+  timeout 10 networkctl reload
+  timeout 10 networkctl reconfigure eth0
+fi
+GUEST_NETWORK
+)
+diagnose_network(){
+  progress "No usable IPv4 address. CT $id network diagnostics follow"
+  ip -br link show dev "$bridge" || :
+  pct config "$id" | grep -E '^(net0|features):' || :
+  run bash -c '
+    ip -br link
+    ip -4 address show dev eth0
+    ip -4 route
+    systemctl --no-pager --failed
+    networkctl --no-pager status eth0
+    journalctl --no-pager -b -u systemd-networkd -u networking -u NetworkManager -n 25
+  ' || :
+}
 addr=''
 wait_start=$SECONDS
+repair_done=0
 for i in {1..60}; do
   if (( (i-1) % 5 == 0 )); then
     progress "Waiting for DHCP on $bridge / eth0 ($((SECONDS-wait_start))s elapsed, attempt $i/60)"
   fi
-  addr=$(run ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk 'NR==1{split($4,a,"/");print a[1]}') || :
+  addr=$(run ip -4 -o addr show dev eth0 scope global 2>/dev/null |
+    awk '$3=="inet" && $4 !~ /^169[.]254[.]/ && $0 !~ / tentative| dadfailed/ {split($4,a,"/");print a[1];exit}') || addr=''
   [[ -z $addr ]] || break
+  if (( i == 4 || (i == 11 && repair_done == 0) )); then
+    if ! python3 -c '
+import json,sys
+net=json.load(sys.stdin).get("net0","").split(",")
+sys.exit(0 if "name=eth0" in net and "ip=dhcp" in net and "link_down=1" not in net else 1)
+' <<<"$cfg"; then
+      diagnose_network
+      die "Proxmox net0 is not an enabled DHCP eth0. No guest network settings changed."
+    fi
+    progress "Raising guest eth0 and activating its DHCP client"
+    if run bash -c "$repair_eth0"; then
+      repair_done=1
+    else
+      progress "Network activation returned an error. Continuing to check for a lease."
+    fi
+  fi
   sleep 2
 done
-[[ -n $addr ]] || die 'Check DHCP and bridge, then resume'
+if [[ -z $addr ]]; then
+  diagnose_network
+  die "DHCP failed on CT $id. Check the diagnostics above, bridge, VLAN and DHCP server. Resume without recreating."
+fi
 progress "CT $id has $addr. Checking GPU devices and configuring APT"
 run test -c "$node"
 run test -c /dev/kfd
