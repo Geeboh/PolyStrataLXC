@@ -31,6 +31,8 @@ bash /root/psx-proxmox.sh create
 
 Choose a storage name, paste the public line, confirm the CT number. Defaults are a fresh cluster ID, vmbr0, 16 logical CPUs, 96 GiB RAM, no swap, 320 GiB NVMe disk, Australia/Hobart and manual boot. Override with environment variables if needed, e.g. `BRIDGE=vmbr1 CACHE=local STORAGE=fast RENDER=/dev/dri/renderD129 bash /root/psx-proxmox.sh create`. Never reuse an occupied CT. The script shares the render node and KFD, leaves the host driver alone and starts only the new guest.
 
+Guest setup starts with C.UTF-8 and generates en_AU.UTF-8 and en_US.UTF-8 before SSH setup. Australian English is the default for new guest logins. Both locales are available for forwarded SSH settings. The host locale remains unchanged.
+
 ### Optional apt-cacher-ng
 
 Set `APT_CACHER_NG` to the cache IPv4 address or IPv4:port on the Proxmox console for create or resume. Port 3142 is the default. For example, replace the documentation address and guest number below with your own.
