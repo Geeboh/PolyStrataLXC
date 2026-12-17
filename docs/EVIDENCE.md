@@ -20,3 +20,15 @@ For [the five-model comparison](MODELS.md), record one row per actual run. Leave
 
 | Model and digest | Runtime | Context | Prefill / decode t/s | Valid tool calls | Tasks passed / tried | Retries | Reasoning tokens | Total seconds | Tasks/s |
 |---|---|---:|---|---|---|---|---|---|---|
+
+## Post-M5 optimisation
+
+Planned. No local results recorded. Keep raw trials in evidence/local/ and link sanitised summaries by run ID to the local run record above. Separate cold, warm and alternating conversations. Record actual input length separately from configured capacity.
+
+| Run / profile | Input / limit | First token ms | Prefill / decode t/s | Peak VRAM / RAM GiB | GPU / host experts | Cache hits or reused tokens |
+|---|---|---:|---|---|---|---|
+
+| Run | Valid calls / attempts | Facts recalled / tested | Tasks passed / planned | Retries | Wall seconds | Tasks/min | Decision or skip reason |
+|---|---|---|---|---:|---:|---:|---|
+
+Include effective flags, kernel selection, draft acceptance if exposed, memory pressure, disk reads and any failures. Mark unavailable counters as unknown. Record the restored M5 model and successful OMP probe separately from the recommendation.

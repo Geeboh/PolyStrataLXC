@@ -77,6 +77,14 @@ Give OMP this first prompt.
 
 Use `bash psx start` to enable and start the service after checking bind settings. Use `bash psx stop` before changing versions. Run `bash psx benchmark` when the loopback API is ready. See [recovery and access removal](docs/OPERATIONS.md). No public installer or validated runtime release is claimed.
 
-## Final step • OMP on agentic
+## Final pilot step • OMP on agentic
 
 After working local inference, OMP follows [the connection procedure](prompts/03-OMP.md). The kit sets up an authenticated LAN endpoint and registers a selectable provider. Future OMP shells need `source /code/PolyStrataLXC/scripts/omp-env.sh` before launching OMP. No change to the default model. The connection test needs Python 3 with PyYAML on agentic.
+
+## After M5 • Optimising local inference
+
+The [roadmap](docs/PLAN.md#post-m5-optimisation--planned) keeps tuning separate from delivery. The first comparison asks whether holding attention history in RAM frees enough VRAM for more experts to improve OMP coding tasks. See the [profiles and measurement procedure](docs/OPTIMISATION.md).
+
+Once the live M5 request is recorded, use this separate OMP prompt from the same checkout.
+
+> Read AGENTS.md and prompts/04-OPTIMISE.md. Run the post-M5 comparisons that the installed revision supports. Restore the verified service and report which settings, if any, improve reliable task completion.

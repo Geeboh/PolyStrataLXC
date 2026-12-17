@@ -33,3 +33,7 @@ llama-server -hf davidondrej/Qwen4-35B-A3B-Cloudroom-GGUF:4bit \
 ```
 
 Verify expert placement and the file hash. Lower GPU layers on VRAM errors. Confirm an answer before tuning. If selecting this fallback for ongoing service, adapt the systemd unit to this tested command and label the provider accurately before M5. Never report this as PolyStrata HIP success.
+
+## Post-M5 experiments
+
+Keep the [test configuration](OPTIMISATION.md) separate from the deployed profile. Use a quiet maintenance window, one model at a time and a loopback-only test listener outside the LAN proxy target. Stop the test process before restarting the original service. For a settings-only test restore the saved configuration, leaving release links intact. Verify the original model, context and authenticated OMP response after restoration. A failed recovery takes priority over further benchmarks.

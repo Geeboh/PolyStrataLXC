@@ -1,4 +1,4 @@
-# Final milestone • agentic
+# Final pilot milestone • agentic
 
 Use the same account that launches OMP. Verify the installed version with omp --version and omp --help. Confirm it uses ~/.omp/agent/models.yml, supports the provider schema, --model provider/id, --no-session and --no-tools. Check Python 3 and PyYAML. Do not edit unrelated settings or switch the default. If the environment uses a custom config path or an existing NODE_EXTRA_CA_CERTS bundle, adapt locally without replacing existing trust.
 
@@ -10,3 +10,5 @@ Use the same account that launches OMP. Verify the installed version with omp --
 If the smoke fails, check the receipt under ~/.omp/agent/backups/polystratalxc and verify the original provider file was restored. python3 scripts/connect-omp.py remove rolls back an unchanged managed configuration. If another edit followed registration, preserve it and remove just the dedicated provider. Stop serving by following docs/OPERATIONS.md. Do not weaken TLS verification to work around a client issue.
 
 [OMP provider schema](https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md)
+
+Close M5 with the verified selector, tested context and recovery procedure. Keep the working settings as the control for [later optimisation](04-OPTIMISE.md). Leave the deployed profile in place at handoff.

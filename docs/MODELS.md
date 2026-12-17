@@ -64,3 +64,7 @@ Use synthetic fixtures in a disposable directory. No production tools, secrets o
 | Efficiency | Count reasoning tokens where reported, output tokens, retries, successful tasks and total elapsed seconds |
 
 Report successful tasks divided by wall time including retries. Separate invalid tool calls and incorrect answers from slow correct ones. Prefer the model that reliably completes work. Q6_K is a hypothesis. Only claim OMP compatibility after the live request in [M5](../prompts/03-OMP.md). If a model is chat-only, say so.
+
+## After the model comparison
+
+Reuse these probes in the [post-M5 runtime comparison](OPTIMISATION.md). Keep the GGUF and template fixed across profiles. Q8 and Q4 in that comparison describe attention cache precision, independent of the weight quantisation chosen here.
