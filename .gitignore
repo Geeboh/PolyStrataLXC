@@ -1,0 +1,11 @@
+.env*
+.local/
+evidence/local/
+*.pem
+*.key
+*.pub
+id_*
+known_hosts*
+*.gguf
+*.log
+__pycache__/
