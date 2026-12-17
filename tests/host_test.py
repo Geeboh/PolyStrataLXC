@@ -6,6 +6,7 @@ with tempfile.TemporaryDirectory() as d:
     s=P('scripts/proxmox.sh').read_text()
     s=s.replace('$EUID == 0','1 == 1').replace('-c $node && -c /dev/kfd','1 == 1')
     s=s.replace('/sys/class/',d+'/sys/class/').replace('/var/lib/polystratalxc',d+'/state')
+    s=s.replace('/etc/systemd/network',d+'/network')
     (root/'host').write_text(s)
     gpu=root/'sys/class/drm/renderD128/device'
     gpu.mkdir(parents=True)
@@ -17,6 +18,13 @@ with tempfile.TemporaryDirectory() as d:
     mock.write_text("""#!/bin/bash
 echo "$0 $*" >> "$SIM/log"
 case ${0##*/} in
+ ip)
+   if [[ $1 == link && $2 == set ]]; then touch "$SIM/up"; fi ;;
+ systemctl)
+   if [[ $1 == is-active && $3 == NetworkManager ]]; then exit 3; fi ;;
+ networkctl)
+   if [[ $1 == reconfigure && -f $SIM/up ]]; then touch "$SIM/renew"; fi ;;
+ ifquery) exit 1 ;;
 pvesm) echo "fast zfspool active 400000000 100 ${FREE:-399999900}" ;;
 pvesh)
  if [[ $2 == /cluster/nextid ]]; then
@@ -29,27 +37,38 @@ pvesh)
  fi
  [[ $2 == /nodes/*/lxc/777/config && $3 == --output-format && $4 == json ]] || exit 2
  token=$(cat "$SIM/state/777/token")
- printf '{"description":"PolyStrataLXC-%s%s\\\\n","hostname":"%s","unprivileged":%s,"features":"%s"}\\n' "$token" "$SUFFIX" "${HOST_TEST:-polystrata-777}" "${UNPRIV:-1}" "${FEATURES-nesting=1}"
+ printf '{"description":"PolyStrataLXC-%s%s\\\\n","hostname":"%s","unprivileged":%s,"features":"%s","net0":"name=eth0,ip=%s"}\\n' "$token" "$SUFFIX" "${HOST_TEST:-polystrata-777}" "${UNPRIV:-1}" "${FEATURES-nesting=1}" "${METHOD:-dhcp}"
  ;;
 pveam) echo 'system ubuntu-24.04-standard_24.04-2_amd64.tar.zst' ;;
 pct)
  case $1 in
  config) echo "description: PolyStrataLXC-$(cat "$SIM/state/777/token")"; echo 'unprivileged: 1' ;;
- status) echo "status: ${STATUS:-stopped}" ;;
+ create)
+   [[ $(umask) == 0022 && "$*" == *"--start 1"* ]] || exit 8
+   touch "$SIM/running" ;;
+ status)
+   mode=stopped
+   if [[ -e $SIM/running ]]; then mode=running; fi
+   echo "status: ${STATUS:-$mode}" ;;
  exec)
    case $4 in
    ip)
+     if [[ $DOWN == yes && ! -f $SIM/renew ]]; then exit 0; fi
+     if [[ $NOLEASE == yes ]]; then echo '2: eth0 inet 169.254.1.2/16 scope global eth0'; exit 0; fi
      if [[ $SLOW == yes ]] && (( $(grep -c 'exec 777 -- ip' "$SIM/log") <= 5 )); then exit 1; fi
      echo '2: eth0 inet 192.0.2.5/24 scope global eth0' ;;
    awk) cut -d' ' -f1,2 "$SIM/test.pub" ;;
-   bash) [[ $BREAK != yes ]] || exit 1 ;;
+   bash)
+     if [[ $6 == *"ip link set dev eth0 up"* ]]; then
+       bash -c "$6" || exit 1
+     elif [[ $BREAK == yes ]]; then exit 1; fi ;;
    esac ;;
  esac ;;
 esac
 exit 0
 """)
     mock.chmod(0o700)
-    for cmd in 'pveversion pvesh pct pveam pvesm ip sleep'.split():
+    for cmd in 'pveversion pvesh pct pveam pvesm ip sleep networkctl systemctl ifquery'.split():
         (root/cmd).symlink_to(mock)
     subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',d+'/test'],check=True)
     def run(mode,**kw):
@@ -72,8 +91,14 @@ exit 0
     for blocked in [dict(BUSY='yes'),dict(RACE='yes')]:
         assert run('create',**blocked).returncode!=0
         assert (old/'token').read_text()=='obsolete'
-    created=run('create',BREAK='yes',FREE='335544320',SLOW='yes')
+    created=run('create',BREAK='yes',FREE='335544320',SLOW='yes',DOWN='yes')
     assert created.returncode!=0 and 'attempt 6/60' in created.stdout, created
+    assert (root/'renew').exists(), created
+    fallback=root/'network/zz-polystratalxc-eth0.network'
+    assert 'DHCP=ipv4' in fallback.read_text()
+    fallback.unlink()
+    profile=root/'network/eth0.network'
+    profile.write_text('[Match]\nName=eth0\n[Network]\nDHCP=ipv4\n')
     archived=list((root/'state').glob('archive-777-*/receipt'))
     assert len(archived)==1 and (archived[0]/'token').read_text()=='obsolete'
     assert (old/'token').read_text()!='obsolete' and not (old/'apt-cache').exists()
@@ -81,7 +106,10 @@ exit 0
     assert '--features nesting=1' in initial and 'pct set' not in initial
     assert '192.0.2.99' not in initial
     starts=(root/'log').read_text().count('pct start')
-    assert starts==1
+    assert starts==0 and '--ostype ubuntu --features nesting=1 --start 1' in initial
+    assert (old/'token').stat().st_mode & 0o077 == 0
+    assert (old/'key').stat().st_mode & 0o077 == 0
+    (root/'running').unlink()
     for bad in (dict(SUFFIX='oops'),dict(UNPRIV='0'),dict(HOST_TEST='wrong')):
         assert run('resume',**bad).returncode!=0
     assert (root/'log').read_text().count('pct start')==starts
@@ -109,3 +137,19 @@ exit 0
     assert log.count('pct create')==1 and '--timezone Australia/Hobart' in log
     assert '--unprivileged 1' in log and 'pct destroy' not in log
     assert '--cores 16 --memory 98304 --swap 0 --rootfs fast:320' in log
+
+    # A working guest bypasses recovery. An unconfigured one reuses PVE's profile.
+    assert (root/'log').read_text().count('/networkctl reconfigure eth0')==1
+    (root/'renew').unlink()
+    (root/'up').unlink()
+    recovered=run('resume',DOWN='yes')
+    assert recovered.returncode==0 and (root/'renew').exists(), recovered
+    assert not fallback.exists() and 'DHCP=ipv4' in profile.read_text()
+    before=(root/'log').read_text()
+    blocked=run('resume',METHOD='manual',NOLEASE='yes')
+    assert blocked.returncode!=0 and 'No guest network settings changed' in blocked.stderr
+    assert '/networkctl reconfigure' not in (root/'log').read_text()[len(before):]
+    failed=run('resume',NOLEASE='yes')
+    assert failed.returncode!=0 and 'network diagnostics' in failed.stdout
+    trace=(root/'log').read_text()[len(before):]
+    assert 'journalctl' in trace and 'apt-get' not in trace and 'pct push' not in trace
