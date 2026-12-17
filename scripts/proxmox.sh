@@ -4,10 +4,12 @@ set -euo pipefail
 umask 077
 die(){ echo "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'Use the Proxmox root console'
-for c in pveversion pvesh pct pveam pvesm ssh-keygen ip python3; do command -v "$c" >/dev/null || die "Missing $c"; done
+for c in pveversion pvesh pct pveam pvesm ssh-keygen ip python3 flock; do command -v "$c" >/dev/null || die "Missing $c"; done
 readonly ram_gib=96 disk_gib=320 cores=16
 readonly required_kib=$((disk_gib * 1024 * 1024))
 mode=${1:-plan}
+progress(){ printf '\n[%3ds] %s\n' "$SECONDS" "$*"; }
+progress "Checking host, GPU, network and storage ($mode)"
 id=${CTID:-}
 bridge=${BRIDGE:-vmbr0}
 store=${STORAGE:-}
@@ -46,10 +48,10 @@ sys=/sys/class/drm/${node##*/}/device
 echo "GPU $node $(readlink -f "$sys")"
 cat "$sys/mem_info_vram_total" || true
 [[ $bridge =~ ^[a-zA-Z0-9_.-]+$ && -d /sys/class/net/$bridge/bridge ]] || die 'Set BRIDGE to a Linux bridge'
-if [[ $mode == resume ]]; then
-  [[ $id =~ ^[1-9][0-9]{2,8}$ ]] || die 'Set CTID for resume'
+if [[ $mode == resume || $mode == nesting ]]; then
+  [[ $id =~ ^[1-9][0-9]{2,8}$ ]] || die "Set CTID for $mode"
 else
-  [[ $mode == plan || $mode == create ]] || die 'Use plan, create or resume'
+  [[ $mode == plan || $mode == create ]] || die 'Use plan, create, nesting or resume'
   id=${id:-$(pvesh get /cluster/nextid)}
   [[ $id =~ ^[1-9][0-9]{2,8}$ ]] || die 'Invalid CTID'
   pvesh get /cluster/nextid --vmid "$id" >/dev/null || die 'ID in use'
@@ -58,23 +60,29 @@ check_store(){
   pvesm status --content rootdir | awk -v s="$store" -v min="$required_kib" '$1==s && $3=="active" && $6~/^[0-9]+$/ && $6>=min{ok=1}END{exit !ok}' ||
     die "Choose active NVMe-backed rootdir storage with at least $disk_gib GiB available"
 }
-if [[ $mode != resume ]]; then
-  echo "CT $id | unprivileged | Ubuntu 24.04 | $cores vCPU | $ram_gib GiB RAM | $disk_gib GiB disk | DHCP $bridge | Australia/Hobart"
+if [[ $mode == plan || $mode == create ]]; then
+  echo "CT $id | unprivileged | nesting=1 | Ubuntu 24.04 | $cores vCPU | $ram_gib GiB RAM | $disk_gib GiB disk | DHCP $bridge | Australia/Hobart"
   echo "Select NVMe-backed storage. Check host memory headroom before confirming."
   awk '/^MemAvailable:/{printf "Current host memory available: %.1f GiB\n", $2/1048576}' /proc/meminfo
   [[ -z $store ]] || check_store
 else
-  echo "Resuming CT $id without resizing"
+  echo "Checking CT $id without resizing"
 fi
 [[ $mode != plan ]] || exit 0
 state=/var/lib/polystratalxc
 mkdir -p -m 700 "$state"
+exec 9>"$state/.$id.lock"
+flock -n 9 || die "Another setup is using CT $id"
+[[ ! -L $state/$id ]] || die 'Unexpected receipt symlink'
 run(){ pct exec "$id" -- "$@"; }
 if [[ $mode == create ]]; then
   [[ -n $store ]] || read -rp 'Root disk storage name from the table above: ' store
   [[ $store =~ ^[a-zA-Z0-9_.-]+$ && $cache =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'Invalid storage name'
   check_store
-  [[ ! -e $state/$id ]] || die 'Receipt already exists. Select a fresh ID.'
+  if [[ -e $state/$id ]]; then
+    [[ -d $state/$id ]] || die 'Unexpected receipt path'
+    echo "CT $id is free. Its old setup record will be archived when you confirm."
+  fi
   read -rp 'Paste the single public line from bash psx key: ' typ key rest
   [[ $typ == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/]{68}$ ]] || die 'Expected one Ed25519 public key'
   tmp=$(mktemp -d)
@@ -84,6 +92,7 @@ if [[ $mode == create ]]; then
   echo "restrict $typ $key omp-polystratalxc" > "$tmp/key"
   read -rp "Type $id to create the new guest on $store: " confirm
   [[ $confirm == "$id" ]] || die 'Cancelled'
+  progress "Checking Ubuntu template and downloading if needed"
   pveam update
   template=$(pveam available --section system | awk '$2~/^ubuntu-24.04-standard_.*_amd64.tar./{print $2}' | sort -V | tail -1)
   [[ -n $template ]] || die 'Ubuntu 24.04 template unavailable'
@@ -92,20 +101,31 @@ if [[ $mode == create ]]; then
   fi
   check_store  # Downloading the template may have used the same pool.
   token=$(cat /proc/sys/kernel/random/uuid)
+  pvesh get /cluster/nextid --vmid "$id" >/dev/null || die "Cannot confirm CT $id is still free"
+  if [[ -d $state/$id ]]; then
+    archive=$(mktemp -d "$state/archive-$id-XXXXXXXX")
+    mv -T "$state/$id" "$archive/receipt"
+    echo "Archived previous setup record in $archive/receipt"
+  fi
+  # Save the new identity before pct create so interruption cannot orphan it.
+  mkdir "$state/$id"
+  cp "$tmp/key" "$state/$id/key"
+  echo "$token" > "$state/$id/token"
+  if [[ -n $proxy ]]; then printf '%s\n' "$proxy" > "$state/$id/apt-cache"; fi
+  progress "Creating CT $id on $store with nesting enabled"
   pct create "$id" "$cache:vztmpl/$template" --hostname "polystrata-$id" \
+    --features nesting=1 \
     --timezone Australia/Hobart --unprivileged 1 --cores "$cores" --memory "$((ram_gib * 1024))" --swap 0 --rootfs "$store:$disk_gib" \
     --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0 \
     --description "PolyStrataLXC-$token" --dev0 "path=/dev/kfd,gid=44,mode=0660" \
     --dev1 "path=$node,gid=44,mode=0660"
-  mkdir "$state/$id"
-  cp "$tmp/key" "$state/$id/key"
-  echo "$token" > "$state/$id/token"
 fi
+progress "Verifying CT $id identity and nesting"
 token=$(cat "$state/$id/token")
 [[ $token =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "Invalid receipt for CT $id"
 # Read structured fields instead of matching the human-readable pct output.
 cfg=$(pvesh get "/nodes/$(hostname -s)/lxc/$id/config" --output-format json)
-python3 -c '
+features=$(python3 -c '
 import json,sys
 cfg=json.load(sys.stdin)
 ct,token=sys.argv[1:]
@@ -115,7 +135,20 @@ if cfg.get("hostname") != "polystrata-"+ct:
     sys.exit("Unexpected hostname for CT "+ct)
 if str(cfg.get("unprivileged")) not in ("1","True"):
     sys.exit("Expected an unprivileged guest")
-' "$id" "$token" <<<"$cfg"
+parts=[p for p in (cfg.get("features") or "").split(",") if p]
+if "nesting=1" not in parts:
+    print(",".join([p for p in parts if not p.startswith("nesting=")]+["nesting=1"]))
+' "$id" "$token" <<<"$cfg")
+if [[ -n $features ]]; then
+  pct set "$id" --features "$features"
+  echo "Configured CT $id with $features"
+  if [[ $(pct status "$id") == 'status: running' ]]; then
+    echo "Restart CT $id when convenient for nesting to take effect. No automatic restart."
+  fi
+else
+  echo "CT $id already has nesting=1 configured."
+fi
+[[ $mode != nesting ]] || exit 0
 if [[ -n $proxy ]]; then
   printf '%s\n' "$proxy" > "$state/$id/apt-cache"
 elif [[ -f $state/$id/apt-cache ]]; then
@@ -123,14 +156,22 @@ elif [[ -f $state/$id/apt-cache ]]; then
   validate_proxy
 fi
 echo "If interrupted, retry with CTID=$id RENDER=$node BRIDGE=$bridge bash $0 resume"
-if [[ $(pct status "$id") == 'status: stopped' ]]; then pct start "$id"; fi
+if [[ $(pct status "$id") == 'status: stopped' ]]; then
+  progress "Starting CT $id"
+  pct start "$id"
+fi
 addr=''
+wait_start=$SECONDS
 for i in {1..60}; do
+  if (( (i-1) % 5 == 0 )); then
+    progress "Waiting for DHCP on $bridge / eth0 ($((SECONDS-wait_start))s elapsed, attempt $i/60)"
+  fi
   addr=$(run ip -4 -o addr show dev eth0 scope global 2>/dev/null | awk 'NR==1{split($4,a,"/");print a[1]}') || :
   [[ -z $addr ]] || break
   sleep 2
 done
 [[ -n $addr ]] || die 'Check DHCP and bridge, then resume'
+progress "CT $id has $addr. Checking GPU devices and configuring APT"
 run test -c "$node"
 run test -c /dev/kfd
 run install -d -m 700 /root/.ssh
@@ -147,10 +188,12 @@ elif [[ -n $proxy ]]; then
     apt-config shell HTTP Acquire::http::Proxy HTTPS Acquire::https::Proxy
   ' _ "http://$proxy/"
 fi
+progress "Updating packages and installing guest dependencies"
 run bash -c 'set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
 apt-get install -y tzdata openssh-server python3 python3-venv git curl ca-certificates pciutils mesa-vulkan-drivers vulkan-tools
+echo "Configuring Australia/Hobart, GPU permissions and SSH"
 ln -snf /usr/share/zoneinfo/Australia/Hobart /etc/localtime
 echo Australia/Hobart > /etc/timezone
 unset TZ
@@ -169,6 +212,7 @@ sshd_path=/usr/sbin/sshd
 "$sshd_path" -T | grep -x "passwordauthentication no"
 systemctl enable --now ssh
 systemctl restart ssh'
+progress "Installing the OMP public key"
 pct push "$id" "$state/$id/key" /root/.ssh/omp-polystrata.pub --perms 0600
 run bash -c 'set -e
 cd /root/.ssh
@@ -177,5 +221,5 @@ chmod 600 authorized_keys
 grep -Fxf omp-polystrata.pub authorized_keys >/dev/null || cat omp-polystrata.pub >> authorized_keys
 echo "$1" > /etc/polystratalxc-id' _ "$token"
 pub=$(run awk '{print $1,$2}' /etc/ssh/ssh_host_ed25519_key.pub)
-echo "Run in the project directory on agentic:"
+progress "CT $id ready for SSH pairing. Run in the project directory on agentic:"
 echo "bash psx pair $addr $pub"
