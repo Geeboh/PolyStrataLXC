@@ -45,6 +45,8 @@ The host saves the selection with the local CT receipt. Before package installat
 
 The host prints elapsed time at each stage, including DHCP updates about every ten seconds while waiting. The final pairing command marks completion of guest setup. If interrupted after creation, use `CTID=123 bash /root/psx-proxmox.sh resume` with your ID. Never run create again for a live guest.
 
+Creation uses the Ubuntu 24.04 lab sequence with nesting and immediate startup. If eth0 has no usable IPv4 after the initial boot window, the installer raises the link and activates the guest DHCP client. It retains existing network profiles. When networkd has no matching configuration, it installs a low-priority eth0 DHCP profile. If no lease arrives, the installer prints network diagnostics and stops before package installation. The host bridge and DHCP server are untouched.
+
 New guests have nesting enabled before first boot. For an existing managed guest, use `CTID=123 bash /root/psx-proxmox.sh nesting` after provisioning finishes. This preserves other features. Restart a running guest at a convenient time to activate a change. See [operations](docs/OPERATIONS.md).
 
 When an ID is free again, confirmed creation archives the old host record automatically and uses fresh settings. Occupied IDs and failed availability checks stop creation.
