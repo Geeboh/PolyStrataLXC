@@ -13,6 +13,21 @@ bridge=${BRIDGE:-vmbr0}
 store=${STORAGE:-}
 cache=${CACHE:-local}
 node=${RENDER:-}
+proxy=${APT_CACHER_NG:-}
+validate_proxy(){
+  [[ -z $proxy || $proxy == off ]] && return 0
+  python3 - "$proxy" <<'PY'
+import ipaddress,sys
+host,sep,port=sys.argv[1].partition(":")
+try:
+    ipaddress.IPv4Address(host)
+    if sep and not (port.isascii() and port.isdecimal() and 1 <= int(port) <= 65535):
+        raise ValueError
+except ValueError:
+    sys.exit("APT_CACHER_NG expects IPv4, IPv4:port or off")
+PY
+}
+validate_proxy
 pveversion
 pvesm status --content rootdir
 ip -br link show type bridge
@@ -101,6 +116,12 @@ if cfg.get("hostname") != "polystrata-"+ct:
 if str(cfg.get("unprivileged")) not in ("1","True"):
     sys.exit("Expected an unprivileged guest")
 ' "$id" "$token" <<<"$cfg"
+if [[ -n $proxy ]]; then
+  printf '%s\n' "$proxy" > "$state/$id/apt-cache"
+elif [[ -f $state/$id/apt-cache ]]; then
+  proxy=$(cat "$state/$id/apt-cache")
+  validate_proxy
+fi
 echo "If interrupted, retry with CTID=$id RENDER=$node BRIDGE=$bridge bash $0 resume"
 if [[ $(pct status "$id") == 'status: stopped' ]]; then pct start "$id"; fi
 addr=''
@@ -114,9 +135,21 @@ run test -c "$node"
 run test -c /dev/kfd
 run install -d -m 700 /root/.ssh
 run test ! -e /etc/polystratalxc-revoked || die 'Key revoked'
+if [[ $proxy == off ]]; then
+  run rm -f /etc/apt/apt.conf.d/90polystratalxc-cache
+elif [[ -n $proxy ]]; then
+  [[ $proxy == *:* ]] || proxy="$proxy:3142"
+  echo "Guest APT HTTP cache: $proxy (HTTPS direct)"
+  run bash -ec '
+    conf=/etc/apt/apt.conf.d/90polystratalxc-cache
+    printf "Acquire::http::Proxy \"%s\";\nAcquire::https::Proxy \"DIRECT\";\n" "$1" > "$conf"
+    chmod 644 "$conf"
+    apt-config shell HTTP Acquire::http::Proxy HTTPS Acquire::https::Proxy
+  ' _ "http://$proxy/"
+fi
 run bash -c 'set -e
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=3 update
+apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
 apt-get install -y tzdata openssh-server python3 python3-venv git curl ca-certificates pciutils mesa-vulkan-drivers vulkan-tools
 ln -snf /usr/share/zoneinfo/Australia/Hobart /etc/localtime
 echo Australia/Hobart > /etc/timezone
