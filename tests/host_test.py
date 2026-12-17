@@ -18,7 +18,12 @@ with tempfile.TemporaryDirectory() as d:
 echo "$0 $*" >> "$SIM/log"
 case ${0##*/} in
 pvesm) echo "fast zfspool active 400000000 100 ${FREE:-399999900}" ;;
-pvesh) [[ $BUSY != yes ]] || exit 1; echo 777 ;;
+pvesh)
+ if [[ $2 == /cluster/nextid ]]; then [[ $BUSY != yes ]] || exit 1; echo 777; exit; fi
+ [[ $2 == /nodes/*/lxc/777/config && $3 == --output-format && $4 == json ]] || exit 2
+ token=$(cat "$SIM/state/777/token")
+ printf '{"description":"PolyStrataLXC-%s%s\\\\n","hostname":"%s","unprivileged":%s}\\n' "$token" "$SUFFIX" "${HOST_TEST:-polystrata-777}" "${UNPRIV:-1}"
+ ;;
 pveam) echo 'system ubuntu-24.04-standard_24.04-2_amd64.tar.zst' ;;
 pct)
  case $1 in
@@ -51,6 +56,11 @@ exit 0
     assert run('create',BUSY='yes').returncode!=0
     assert 'pct create' not in (root/'log').read_text()
     assert run('create',BREAK='yes',FREE='335544320').returncode!=0
+    starts=(root/'log').read_text().count('pct start')
+    assert starts==1
+    for bad in (dict(SUFFIX='oops'),dict(UNPRIV='0'),dict(HOST_TEST='wrong')):
+        assert run('resume',**bad).returncode!=0
+    assert (root/'log').read_text().count('pct start')==starts
     r=run('resume',FREE='100')
     assert r.returncode==0 and 'bash psx pair 192.0.2.5 ssh-ed25519' in r.stdout,(r.stdout,r.stderr)
     log=(root/'log').read_text()
