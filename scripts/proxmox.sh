@@ -5,6 +5,8 @@ umask 077
 die(){ echo "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'Use the Proxmox root console'
 for c in pveversion pvesh pct pveam pvesm ssh-keygen ip; do command -v "$c" >/dev/null || die "Missing $c"; done
+readonly ram_gib=96 disk_gib=320 cores=16
+readonly required_kib=$((disk_gib * 1024 * 1024))
 mode=${1:-plan}
 id=${CTID:-}
 bridge=${BRIDGE:-vmbr0}
@@ -37,7 +39,18 @@ else
   [[ $id =~ ^[1-9][0-9]{2,8}$ ]] || die 'Invalid CTID'
   pvesh get /cluster/nextid --vmid "$id" >/dev/null || die 'ID in use'
 fi
-echo "CT $id | unprivileged | Ubuntu 24.04 | 16 vCPU | 64 GiB | 160 GiB | DHCP $bridge | Australia/Hobart"
+check_store(){
+  pvesm status --content rootdir | awk -v s="$store" -v min="$required_kib" '$1==s && $3=="active" && $6~/^[0-9]+$/ && $6>=min{ok=1}END{exit !ok}' ||
+    die "Choose active NVMe-backed rootdir storage with at least $disk_gib GiB available"
+}
+if [[ $mode != resume ]]; then
+  echo "CT $id | unprivileged | Ubuntu 24.04 | $cores vCPU | $ram_gib GiB RAM | $disk_gib GiB disk | DHCP $bridge | Australia/Hobart"
+  echo "Select NVMe-backed storage. Check host memory headroom before confirming."
+  awk '/^MemAvailable:/{printf "Current host memory available: %.1f GiB\n", $2/1048576}' /proc/meminfo
+  [[ -z $store ]] || check_store
+else
+  echo "Resuming CT $id without resizing"
+fi
 [[ $mode != plan ]] || exit 0
 state=/var/lib/polystratalxc
 mkdir -p -m 700 "$state"
@@ -45,7 +58,7 @@ run(){ pct exec "$id" -- "$@"; }
 if [[ $mode == create ]]; then
   [[ -n $store ]] || read -rp 'Root disk storage name from the table above: ' store
   [[ $store =~ ^[a-zA-Z0-9_.-]+$ && $cache =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'Invalid storage name'
-  pvesm status --content rootdir | awk -v s="$store" '$1==s && $3=="active" && $6>=167772160{ok=1}END{exit !ok}' || die 'Choose active rootdir storage with at least 160 GiB available'
+  check_store
   [[ ! -e $state/$id ]] || die 'Receipt already exists. Select a fresh ID.'
   read -rp 'Paste the single public line from bash psx key: ' typ key rest
   [[ $typ == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/]{68}$ ]] || die 'Expected one Ed25519 public key'
@@ -62,9 +75,10 @@ if [[ $mode == create ]]; then
   if ! pveam list "$cache" | awk '{print $1}' | grep -Fx "$cache:vztmpl/$template" >/dev/null; then
     pveam download "$cache" "$template"
   fi
+  check_store  # Downloading the template may have used the same pool.
   token=$(cat /proc/sys/kernel/random/uuid)
   pct create "$id" "$cache:vztmpl/$template" --hostname "polystrata-$id" \
-    --timezone Australia/Hobart --unprivileged 1 --cores 16 --memory 65536 --swap 0 --rootfs "$store:160" \
+    --timezone Australia/Hobart --unprivileged 1 --cores "$cores" --memory "$((ram_gib * 1024))" --swap 0 --rootfs "$store:$disk_gib" \
     --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0 \
     --description "PolyStrataLXC-$token" --dev0 "path=/dev/kfd,gid=44,mode=0660" \
     --dev1 "path=$node,gid=44,mode=0660"

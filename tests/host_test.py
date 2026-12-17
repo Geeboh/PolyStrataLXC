@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as d:
     mock.write_text("""#!/bin/bash
 echo "$0 $*" >> "$SIM/log"
 case ${0##*/} in
-pvesm) echo 'fast zfspool active 400000000 100 399999900' ;;
+pvesm) echo "fast zfspool active 400000000 100 ${FREE:-399999900}" ;;
 pvesh) [[ $BUSY != yes ]] || exit 1; echo 777 ;;
 pveam) echo 'system ubuntu-24.04-standard_24.04-2_amd64.tar.zst' ;;
 pct)
@@ -42,12 +42,18 @@ exit 0
         env=dict(PATH=d+':/usr/bin:/bin',SIM=d,STORAGE='fast',CTID='777',RENDER='/dev/dri/renderD128',**kw)
         return subprocess.run(['bash',d+'/host',mode],env=env,text=True,capture_output=True,
                               input=(root/'test.pub').read_text()+'777\n',timeout=10)
-    assert run('plan').returncode==0
+    plan=run('plan')
+    assert plan.returncode==0 and '96 GiB RAM | 320 GiB disk' in plan.stdout
+    for mode in ('plan','create'):
+        low=run(mode,FREE='335544319')
+        assert low.returncode!=0 and 'at least 320 GiB' in low.stderr
+    assert run('plan',FREE='335544320').returncode==0
     assert run('create',BUSY='yes').returncode!=0
     assert 'pct create' not in (root/'log').read_text()
-    assert run('create',BREAK='yes').returncode!=0
-    r=run('resume')
+    assert run('create',BREAK='yes',FREE='335544320').returncode!=0
+    r=run('resume',FREE='100')
     assert r.returncode==0 and 'bash psx pair 192.0.2.5 ssh-ed25519' in r.stdout,(r.stdout,r.stderr)
     log=(root/'log').read_text()
     assert log.count('pct create')==1 and '--timezone Australia/Hobart' in log
     assert '--unprivileged 1' in log and 'pct destroy' not in log
+    assert '--cores 16 --memory 98304 --swap 0 --rootfs fast:320' in log

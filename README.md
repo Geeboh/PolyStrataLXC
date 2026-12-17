@@ -4,6 +4,10 @@ Run Qwen4-35B-A3B on an RX 5700 XT and EPYC 7302. OMP operates the guest from ag
 
 **Status • kickoff, 17 December 2026.** Local simulation passed. The first real guest, Linux HIP inference, Cloudroom and LAN service still need validation. [Project overview](PolyStrataLXC_Overview.pdf) · [Plan](docs/PLAN.md) · [Operations](docs/OPERATIONS.md) · [Evidence](docs/EVIDENCE.md)
 
+## Approved guest and models
+
+16 logical CPUs · 96 GiB RAM · 320 GiB NVMe · RX 5700 XT 8 GiB · Australia/Hobart. [Model matrix and testing procedure](docs/MODELS.md) covers standard Qwen4, Cloudroom and three optional Turbo Brilliance variants. Q6_K is the first optional tool-calling candidate. Final delivery requires a live request through OMP on agentic.
+
 ## 1. On agentic, as the account running OMP
 
 ```bash
@@ -12,11 +16,11 @@ cd /code/PolyStrataLXC
 bash psx key
 ```
 
-Use the existing checkout if present. Copy the single public line beginning with `ssh-ed25519`. The unattended key stays under this account's ~/.ssh/polystratalxc with mode 0600. Anyone who can read the private key can administer the new guest. Never paste it into OMP, a chat or GitHub.
+If already cloned, use the existing checkout and run `git pull --ff-only` on main before `bash psx key`. Copy the single public line beginning with `ssh-ed25519`. The unattended key stays under this account's ~/.ssh/polystratalxc with mode 0600. Anyone who can read the private key can administer the new guest. Never paste it into OMP, a chat or GitHub.
 
 ## 2. On the actual Proxmox node with the Radeon, as root
 
-Use a trusted management network with DHCP and reachability from agentic. This requires current PVE with native devN support, Ubuntu 24.04 templates, /dev/kfd, amdgpu and a Linux bridge. Check free memory and select fast storage. The default cache is local. Use a different filename if /root/psx-proxmox.sh already exists.
+Use a trusted management network with DHCP and reachability from agentic. This requires current PVE with native devN support, Ubuntu 24.04 templates, /dev/kfd, amdgpu and a Linux bridge. Check free memory and select NVMe-backed storage. The default cache is local. Download the updated script even if you previously saved a copy. Verify the plan shows 96 GiB RAM and 320 GiB disk before creation. Existing guests are never resized by this script.
 
 ```bash
 curl -fSL https://raw.githubusercontent.com/Geeboh/PolyStrataLXC/main/scripts/proxmox.sh -o /root/psx-proxmox.sh
@@ -25,7 +29,7 @@ bash /root/psx-proxmox.sh plan
 bash /root/psx-proxmox.sh create
 ```
 
-Choose a storage name, paste the public line, confirm the CT number. Defaults are a fresh cluster ID, vmbr0, 16 logical CPUs, 64 GiB RAM, no swap, 160 GiB disk, Australia/Hobart and manual boot. Override with environment variables if needed, e.g. `BRIDGE=vmbr1 CACHE=local STORAGE=fast RENDER=/dev/dri/renderD129 bash /root/psx-proxmox.sh create`. Never reuse an occupied CT. The script shares the render node and KFD, leaves the host driver alone and starts only the new guest.
+Choose a storage name, paste the public line, confirm the CT number. Defaults are a fresh cluster ID, vmbr0, 16 logical CPUs, 96 GiB RAM, no swap, 320 GiB NVMe disk, Australia/Hobart and manual boot. Override with environment variables if needed, e.g. `BRIDGE=vmbr1 CACHE=local STORAGE=fast RENDER=/dev/dri/renderD129 bash /root/psx-proxmox.sh create`. Never reuse an occupied CT. The script shares the render node and KFD, leaves the host driver alone and starts only the new guest.
 
 ## 3. Back on agentic
 

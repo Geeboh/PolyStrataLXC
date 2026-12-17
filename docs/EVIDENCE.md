@@ -13,3 +13,10 @@ Keep raw output under evidence/local/ on agentic, outside commits. For each run 
 - [Qwen4 settings and measurements](https://github.com/simplexai-labs/PolyStrata/blob/main/docs/models/qwen4.md) report 41.6 generated tokens/s at 6K and 40.1 at 30K on Windows with drafting. Single runs, different host.
 - [Cloudroom](https://huggingface.co/davidondrej/Qwen4-35B-A3B-Cloudroom-GGUF) and [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md) document the alternative.
 - [Proxmox pct](https://pve.proxmox.com/pve-docs/pct.1.html) and [template management](https://pve.proxmox.com/pve-docs/pveam.1.html) cover the host commands.
+
+Local sizing regression • The simulated Proxmox CLI received 16 cores, 98,304 MiB, zero swap and a 320 GiB root disk. The mock rejected 335,544,319 KiB free and accepted 335,544,320 KiB. Resume after allocation succeeded without creating another guest. No real storage or GPU was used.
+
+For [the five-model comparison](MODELS.md), record one row per actual run. Leave unsupported metrics blank and explain skipped candidates. Use a separate row for each runtime.
+
+| Model and digest | Runtime | Context | Prefill / decode t/s | Valid tool calls | Tasks passed / tried | Retries | Reasoning tokens | Total seconds | Tasks/s |
+|---|---|---:|---|---|---|---|---|---|---|

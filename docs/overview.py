@@ -33,7 +33,7 @@ for i,(m,desc,status) in enumerate(rows):
     line(87,y+4,desc.strip(),10)
     line(467,y+4,'WE ARE HERE' if here else status.strip().upper(),9,teal,True)
 line(40,240,'Operating envelope',17,ink,True)
-for i,(k,v) in enumerate([('Guest','16 logical CPUs, 64 GiB RAM, 160 GiB fast disk and DHCP.'),('Access','The SSH key stays on agentic. The guest runs inference as a separate user.'),('Model','Start with UD-IQ4_XS at 8K. Test Cloudroom 4-bit independently.'),('Delivery','Use a private HTTPS endpoint and a selectable OMP provider.')]):
+for i,(k,v) in enumerate([('Guest','16 logical CPUs, 96 GiB RAM, 320 GiB NVMe disk and DHCP.'),('Access','The SSH key stays on agentic. The guest runs inference as a separate user.'),('Model','UD-IQ4_XS baseline, Cloudroom and optional Turbo Brilliance Q6_K.'),('Delivery','Use a private HTTPS endpoint and a selectable OMP provider.')]):
     line(40,210-25*i,k,10,teal,True)
     line(109,210-25*i,v,10)
 box(40,103,514,1,'#B2CDD1')
