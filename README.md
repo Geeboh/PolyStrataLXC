@@ -41,6 +41,14 @@ APT_CACHER_NG=192.0.2.20 CTID=123 bash /root/psx-proxmox.sh resume
 
 The host saves the selection with the local CT receipt. Before package installation, the guest writes /etc/apt/apt.conf.d/90polystratalxc-cache. HTTP repositories use the cache and HTTPS goes direct. Proxmox host APT, template and model downloads are unchanged. Check with `pct exec 123 -- apt-config shell HTTP Acquire::http::Proxy HTTPS Acquire::https::Proxy`. If the proxy is unavailable, retry resume with `APT_CACHER_NG=off` to remove the managed file.
 
+### Progress, recovery and reused IDs
+
+The host prints elapsed time at each stage, including DHCP updates about every ten seconds while waiting. The final pairing command marks completion of guest setup. If interrupted after creation, use `CTID=123 bash /root/psx-proxmox.sh resume` with your ID. Never run create again for a live guest.
+
+New guests have nesting enabled before first boot. For an existing managed guest, use `CTID=123 bash /root/psx-proxmox.sh nesting` after provisioning finishes. This preserves other features. Restart a running guest at a convenient time to activate a change. See [operations](docs/OPERATIONS.md).
+
+When an ID is free again, confirmed creation archives the old host record automatically and uses fresh settings. Occupied IDs and failed availability checks stop creation.
+
 ## 3. Back on agentic
 
 Run the complete `bash psx pair ...` command printed by your trusted Proxmox console from /code/PolyStrataLXC. This pins the guest's public host key before the first connection. Reserve the DHCP address. Then run
