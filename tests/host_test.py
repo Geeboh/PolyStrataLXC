@@ -153,3 +153,23 @@ exit 0
     assert failed.returncode!=0 and 'network diagnostics' in failed.stdout
     trace=(root/'log').read_text()[len(before):]
     assert 'journalctl' in trace and 'apt-get' not in trace and 'pct push' not in trace
+
+    # Run the guest locale fragment against a temporary locale.gen and fake tools.
+    section=s[s.index('export DEBIAN_FRONTEND='):s.index('apt-get install -y tzdata')]
+    assert section.index('LC_ALL=C.UTF-8') < section.index('apt-get -o')
+    assert section.index('install -y locales') < section.index('locale-gen')
+    gen=root/'locale.gen'
+    gen.write_text('# en_AU.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\nfr_FR.UTF-8 UTF-8\n')
+    section=section.replace('/etc/locale.gen',str(gen))
+    shell="""
+apt-get(){ test "$LC_ALL" = C.UTF-8; }
+locale-gen(){ :; }
+locale(){ echo "$CHARMAP"; }
+update-locale(){ test "$1" = LANG=en_AU.UTF-8; }
+"""
+    for encoding in ('UTF-8','UTF-8','ANSI_X3.4-1968'):
+        check=subprocess.run(['bash','-ec',shell+section],capture_output=True,
+                             env=dict(os.environ,CHARMAP=encoding))
+        assert (check.returncode==0)==(encoding=='UTF-8')
+    for loc in ('en_AU','en_US','fr_FR'):
+        assert gen.read_text().splitlines().count(loc+'.UTF-8 UTF-8')==1
