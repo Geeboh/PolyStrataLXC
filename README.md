@@ -31,6 +31,16 @@ bash /root/psx-proxmox.sh create
 
 Choose a storage name, paste the public line, confirm the CT number. Defaults are a fresh cluster ID, vmbr0, 16 logical CPUs, 96 GiB RAM, no swap, 320 GiB NVMe disk, Australia/Hobart and manual boot. Override with environment variables if needed, e.g. `BRIDGE=vmbr1 CACHE=local STORAGE=fast RENDER=/dev/dri/renderD129 bash /root/psx-proxmox.sh create`. Never reuse an occupied CT. The script shares the render node and KFD, leaves the host driver alone and starts only the new guest.
 
+### Optional apt-cacher-ng
+
+Set `APT_CACHER_NG` to the cache IPv4 address or IPv4:port on the Proxmox console for create or resume. Port 3142 is the default. For example, replace the documentation address and guest number below with your own.
+
+```bash
+APT_CACHER_NG=192.0.2.20 CTID=123 bash /root/psx-proxmox.sh resume
+```
+
+The host saves the selection with the local CT receipt. Before package installation, the guest writes /etc/apt/apt.conf.d/90polystratalxc-cache. HTTP repositories use the cache and HTTPS goes direct. Proxmox host APT, template and model downloads are unchanged. Check with `pct exec 123 -- apt-config shell HTTP Acquire::http::Proxy HTTPS Acquire::https::Proxy`. If the proxy is unavailable, retry resume with `APT_CACHER_NG=off` to remove the managed file.
+
 ## 3. Back on agentic
 
 Run the complete `bash psx pair ...` command printed by your trusted Proxmox console from /code/PolyStrataLXC. This pins the guest's public host key before the first connection. Reserve the DHCP address. Then run
