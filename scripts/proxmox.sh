@@ -2,6 +2,7 @@
 # Run locally on the Proxmox node as root. No login to agentic or host SSH required.
 set -euo pipefail
 umask 077
+export LC_ALL=C.UTF-8
 die(){ echo "$*" >&2; exit 1; }
 [[ $EUID == 0 ]] || die 'Use the Proxmox root console'
 for c in pveversion pvesh pct pveam pvesm ssh-keygen ip python3 flock; do command -v "$c" >/dev/null || die "Missing $c"; done
@@ -262,8 +263,21 @@ elif [[ -n $proxy ]]; then
 fi
 progress "Updating packages and installing guest dependencies"
 run bash -c 'set -e
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+apt-get install -y locales
+echo "Generating Australian and US English UTF-8 locales"
+for loc in en_AU en_US; do
+  grep -Eq "^[[:space:]]*${loc}[.]UTF-8[[:space:]]+UTF-8([[:space:]]|$)" /etc/locale.gen ||
+    printf "\n%s.UTF-8 UTF-8\n" "$loc" >> /etc/locale.gen
+done
+locale-gen
+for loc in en_AU en_US; do
+  test "$(LC_ALL=$loc.UTF-8 locale charmap)" = UTF-8
+done
+update-locale LANG=en_AU.UTF-8
+export LANG=en_AU.UTF-8
+unset LC_ALL
 apt-get install -y tzdata openssh-server python3 python3-venv git curl ca-certificates pciutils mesa-vulkan-drivers vulkan-tools
 echo "Configuring Australia/Hobart, GPU permissions and SSH"
 ln -snf /usr/share/zoneinfo/Australia/Hobart /etc/localtime
