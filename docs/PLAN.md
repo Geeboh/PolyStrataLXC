@@ -1,5 +1,7 @@
 # Pilot scope • 0.1
 
+The table below records the last committed pilot ledger. The operator reports M5 passed and M4 remains open. Reconcile the local evidence and PDF before updating the milestone rows.
+
 | Milestone | Outcome | Status |
 |---|---|---|
 | M0 | Bootstrap scripts and local simulations | Complete |
@@ -17,13 +19,18 @@ Defer large-context experiments above 32K, concurrent users, dashboards, automat
 
 ## Post-M5 optimisation • Planned
 
-M5 completes pilot 0.1. Start this phase separately with the [optimisation prompt](../prompts/04-OPTIMISE.md) after recording the live M5 result. No experiment or performance target below affects pilot delivery.
+A verified live M5 handoff enables this phase even if M4 has an outstanding lifecycle test. Track M4 independently and keep release readiness open until the required evidence exists. These experiments add no pilot gates.
 
-| Pass | Decision |
-|---|---|
-| 1 • GPU and memory | Establish the 8K and 32K controls. Compare gfx1010 kernels, Q8 and Q4 KV, RAM block caching and dynamic expert placement. |
-| 2 • Agent turns | Compare native BasinKV, conversation reuse, embedded MTP and optional DFlash2 against the best compatible control. |
-| 3 • Context | Test actual 64K, 128K and 256K workloads in order where supported. Consider NVMe only under measured RAM pressure. |
-| 4 • Selection | Rank reliable tasks per minute, document the useful context limit and restore the M5 service. |
+Use the [complete operator prompt](../prompts/05-CODING-AGENT.md), [coding agent research plan](CODING_AGENT.md) and [runtime guide](OPTIMISATION.md). The four runtime passes are part of this sequence. Record sanitised results in the [ledger](EVIDENCE.md#post-m5-optimisation).
 
-Follow the [experiment guide](OPTIMISATION.md). Record progress separately in the [ledger](EVIDENCE.md#post-m5-optimisation). Concurrent users, dashboards, automatic routing, training and engine changes remain deferred.
+| Stage | Work | Decision |
+|---|---|---|
+| 1 • First patch | Isolate the coding identity, trace all routes and stream an OMP read, edit and test cycle on the retry fixture. | Can the model complete a verified patch and report failures accurately? |
+| 2 • OMP efficiency | Diagnose tool grammar, stream assembly, answer limits, edit anchors, targeted retrieval, compaction and helper calls. Trial WEAVE, RATCHET and SPECTRE where available. | Which changes reduce fresh tokens, retries and recovery time per correct patch? |
+| 3 • Runtime | Compare gfx1010 tuning, CPU placement, expert residency, plain, staged and always-on KV, BasinKV, prefix reuse, short turns, MTP and DFlash2. | Which configuration reduces time to the first useful action and total task time? |
+| 4 • Models | Screen existing assets. Queue matched ISTA and Swift GSQ, higher precision Qwen4 and conditional specialist or small models for separate acquisition. | Which model and effort wins for each task family? |
+| 5 • Context and capacity | Test genuine 64K, 128K and 256K inputs progressively, exhaustive retrieval, isolation and short-turn recovery. Consider NVMe only under measured pressure. | Report daily context, largest verified context and sustainable workload share. |
+| 6 • Evaluation | Compare independent checks on six synthetic project families, recovery cases, held-out variants and equivalent Luna evidence. | Rank accepted tasks/hour including failures, retries and review. Report human time and unreviewed results separately. |
+| 7 • Daily operation | Design limited API routes, pinned startup and rollback, cancellation, queue priority and cache privacy. Trial supervised adoption by task class. | Recommend a profile per class and restore the M5 service. Changes to defaults and deployment require a separate decision. |
+
+Keep automatic routing, new infrastructure, training and hardware purchases deferred. The [runtime-only prompt](../prompts/04-OPTIMISE.md) remains available for a narrower comparison.

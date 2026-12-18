@@ -2,7 +2,7 @@
 
 Run Qwen4-35B-A3B on an RX 5700 XT and EPYC 7302. OMP operates the guest from agentic. The Proxmox console owns provisioning and recovery.
 
-**Status • kickoff, 17 December 2026.** Local simulation passed. The first real guest, Linux HIP inference, Cloudroom and LAN service still need validation. [Project overview](PolyStrataLXC_Overview.pdf) · [Plan](docs/PLAN.md) · [Operations](docs/OPERATIONS.md) · [Evidence](docs/EVIDENCE.md)
+**Pilot 0.1** • Use the latest operator ledger for deployment evidence. The reported M5 handoff enables coding trials while M4 upgrade and rollback evidence remains open. [Project overview](PolyStrataLXC_Overview.pdf) · [Plan](docs/PLAN.md) · [Operations](docs/OPERATIONS.md) · [Evidence](docs/EVIDENCE.md)
 
 ## Approved guest and models
 
@@ -85,6 +85,6 @@ After working local inference, OMP follows [the connection procedure](prompts/03
 
 The [roadmap](docs/PLAN.md#post-m5-optimisation--planned) keeps tuning separate from delivery. The first comparison asks whether holding attention history in RAM frees enough VRAM for more experts to improve OMP coding tasks. See the [profiles and measurement procedure](docs/OPTIMISATION.md).
 
-Once the live M5 request is recorded, use this separate OMP prompt from the same checkout.
+For the full [daily coding agent programme](docs/CODING_AGENT.md), use the following prompt after recording the live M5 request. The runtime comparison is included.
 
-> Read AGENTS.md and prompts/04-OPTIMISE.md. Run the post-M5 comparisons that the installed revision supports. Restore the verified service and report which settings, if any, improve reliable task completion.
+> Read AGENTS.md and prompts/05-CODING-AGENT.md. Execute the post-M5 roadmap from the recorded handoff. Restore the working service and report verified results, open lifecycle evidence and recommendations by task class.
