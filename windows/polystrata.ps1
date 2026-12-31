@@ -13,7 +13,8 @@ param(
   [switch]$ConfirmThirdParty,
   [switch]$SkipOmp,
   [switch]$EnableTools,
-  [switch]$Trial
+  [switch]$Trial,
+  [switch]$ReusePrepared
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -414,6 +415,48 @@ function Replace-Option($Config,[string]$Flag,[string]$Value) {
   $a[$index+1]=$Value; $Config.args=$a
 }
 
+function Get-PreparedHipTrial($Baseline,$Lock,[int]$TrialPort) {
+  if (!$Baseline.omp -or !(Test-Path -LiteralPath $Baseline.omp -PathType Leaf)) { throw 'Existing OMP executable required for prepared HIP retest.' }
+  $release="HIP-$Model-$Context-$Threads-auto-$TrialPort-$($Lock.revision.Substring(0,12))-$($StrataRev.Substring(0,12))-$($OmpRev.Substring(0,8))"
+  $stage=Join-Path $Root "releases\$release"
+  $cwd=Join-Path $stage 'terminal'
+  $exe=Join-Path $cwd '.venv\Scripts\python.exe'
+  $engine=Join-Path $cwd 'engine-poly\strata-poly.exe'
+  $server=Join-Path $cwd 'serve\server.py'
+  foreach ($path in @($exe,$engine,$server)) { if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Prepared artifact missing: $path. Baseline not stopped." } }
+  if (!(Test-Path -LiteralPath (Join-Path $stage '.git') -PathType Container)) { throw 'Prepared source checkout missing.' }
+  $head=& git.exe -C $stage rev-parse HEAD
+  if ($LASTEXITCODE -ne 0 -or $head -ne $StrataRev) { throw 'Prepared source revision mismatch.' }
+  & git.exe -C $stage diff --quiet HEAD --
+  if ($LASTEXITCODE -ne 0) { throw 'Prepared tracked source differs from pin; refusing reuse.' }
+  $models=Join-Path $Root ("models\"+$Lock.revision)
+  $first=Join-Path $models ([IO.Path]::GetFileName($Lock.files[0].path))
+  $configs=@(Get-ChildItem -LiteralPath $stage -Filter 'strata-*.json' -File -Recurse | Where-Object { $_.DirectoryName -eq $stage -or $_.DirectoryName -eq $cwd })
+  if ($configs.Count -ne 1) { throw 'Expected exactly one prepared Strata run config.' }
+  $cfgText=Get-Content -LiteralPath $configs[0].FullName -Raw
+  if ($cfgText -notmatch [regex]::Escape([IO.Path]::GetFileName($first))) { throw 'Prepared config does not reference the selected GGUF.' }
+  $args=@($server,'--config',$configs[0].FullName,'--engine','strata','--host','127.0.0.1','--port',"$TrialPort",'--offline','--strict-model')
+  # Require an existing successful inference receipt for these exact launch arguments.
+  $evidence=$null
+  foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $Root 'logs') -Filter 'qualification-*.json' -File | Sort-Object LastWriteTime -Descending)) {
+    try { $e=Read-Json $file.FullName } catch { continue }
+    if ($e.release -ne $release -or $e.backend -ne 'HIP' -or $e.revision -ne $Lock.revision -or $e.model -ne $Model) { continue }
+    if (($e.args -join [char]31) -cne ($args -join [char]31)) { continue }
+    $measured=@($e.rows | Where-Object { !$_.warmup })
+    if ($measured.Count -ne 6 -or @($measured | Where-Object { $_.correct -ne $true }).Count) { continue }
+    if (@($measured | Where-Object { $_.workload -eq 'decode' }).Count -ne 3 -or @($measured | Where-Object { $_.workload -eq 'prefill' }).Count -ne 3) { continue }
+    $evidence=$file.FullName; break
+  }
+  if (!$evidence) { throw 'No matching successful prepared HIP inference receipt; refusing reuse.' }
+  Need-Space $Root 0 10GB
+  foreach ($file in $Lock.files) {
+    $path=Join-Path $models ([IO.Path]::GetFileName($file.path))
+    if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -ne [long]$file.size) { throw "Prepared GGUF missing or wrong size: $path" }
+    Check-Hash $path $file.sha256
+  }
+  Say "Prepared HIP reuse verified against $evidence; no setup, compile or model download"
+  return [ordered]@{release=$release;backend='HIP';model=$Model;revision=$Lock.revision;first=$first;context=$Context;threads=$Threads;cpuMoe=$CpuMoe;port=$TrialPort;alias="psw-$($Model.ToLower())";exe=$exe;cwd=$cwd;args=$args;omp=$Baseline.omp}
+}
 function Self-Test {
   if ((Select-TrialPort 8095 8095 $false) -ne 8096 -or (Select-TrialPort 8095 8095 $true) -ne 8096 -or (Select-TrialPort 65535 65535 $true) -ne 65534 -or (Select-TrialPort 8095 8100 $true) -ne 8100) { throw 'Trial port selection regression' }
   $spec=Profile Baseline
@@ -466,14 +509,16 @@ foreach ($name in @('TEMP','TMP','HF_HOME','PIP_CACHE_DIR','STRATA_RAM_KEEP_GIB'
 $env:TEMP=Join-Path $Root 'cache'; $env:TMP=$env:TEMP
 $env:HF_HOME=Join-Path $Root 'cache\hf'; $env:PIP_CACHE_DIR=Join-Path $Root 'cache\pip'
 $restore=$null
+$prepared=$null
 try {
+  if ($ReusePrepared -and (!$Trial -or $Action -ne 'Install' -or $Backend -ne 'HIP' -or $SkipOmp -or $PSBoundParameters.ContainsKey('CpuMoe'))) { throw '-ReusePrepared requires Install -Trial -Backend HIP with OMP and automatic placement.' }
   if ($Trial -and $Action -ne 'Install') { throw '-Trial is only for Install' }
   if ($Action -eq 'Tune' -or $Trial) {
     $baseline=(Read-Json $active).current
     Assert-ManagedListener $baseline
     if ($Trial -and $Model -ne 'Baseline' -and !$ConfirmThirdParty) { throw 'Trial requires third-party model confirmation before stopping baseline' }
     if ($Trial -and $Model -ne $baseline.model) { throw 'Trial must use the active model' }
-    if ($Trial -and $Backend -eq 'HIP') {
+    if ($Trial -and $Backend -eq 'HIP' -and !$ReusePrepared) {
       if (!(Get-Command git.exe -ErrorAction SilentlyContinue) -or !(Get-Command python.exe -ErrorAction SilentlyContinue)) { throw 'HIP requires existing Git and 64-bit Python 3.10+. Baseline was not stopped.' }
       Native 'python.exe' @('-c','import sys; assert sys.version_info >= (3,10) and sys.maxsize > 2**32')
       Need-Space $Root 12GB 10GB
@@ -485,12 +530,22 @@ try {
     # Use a distinct trial port to avoid baseline TCP teardown blocking the candidate.
     $Port=Select-TrialPort ([int]$baseline.port) $Port ($PSBoundParameters.ContainsKey('Port'))
     Assert-PortFree $Port
+    if ($ReusePrepared) { $prepared=Get-PreparedHipTrial $baseline $trialLock $Port }
     Say "Trial listener port $Port; baseline port $($baseline.port) is reserved for recovery"
     Stop-Managed
     $restore=$baseline
   }
   switch ($Action) {
     Install {
+      if ($ReusePrepared) {
+        $id=Launch $prepared
+        $prepared['id']=$id
+        Measure-Profile $prepared
+        Test-AgentRead $prepared
+        Write-Json (Join-Path (Split-Path -Parent $prepared.cwd) 'trial.json') $prepared
+        Say 'Prepared HIP qualification passed; preserving active baseline.'
+        break
+      }
       if (Test-Path -LiteralPath $running) { throw 'Stop the managed server before staging an install.' }
       if ($Model -ne 'Baseline' -and !$ConfirmThirdParty) { throw 'Review third-party model card and template risk; rerun with -ConfirmThirdParty.' }
       if ($Model -ne 'Baseline' -and $Backend -eq 'Auto') { $Backend='Vulkan' }
