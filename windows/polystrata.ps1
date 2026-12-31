@@ -291,7 +291,13 @@ function Measure-Profile($Config) {
   foreach ($work in $workloads) {
     foreach ($i in 0..3) {
       Assert-ManagedListener $Config
-      $body=@{model=$id;messages=@(@{role='user';content=$work.prompt});temperature=0;max_tokens=$work.max;stream=$false}
+      # A different leading nonce prevents reuse of the long shared prompt prefix.
+      $prompt=$work.prompt; $expectedAnswer=$work.expected
+      if ($work.name -eq 'prefill') {
+        $expectedAnswer='ALPHA'+[guid]::NewGuid().ToString('N').Substring(0,8).ToUpperInvariant()
+        $prompt="Remember the code $expectedAnswer. $prefill Return exactly the remembered code."
+      }
+      $body=@{model=$id;messages=@(@{role='user';content=$prompt});temperature=0;max_tokens=$work.max;stream=$false}
       if ($Config.backend -eq 'Vulkan') { $body.cache_prompt=$false; $body.timings_per_token=$true; $body.chat_template_kwargs=@{enable_thinking=$false} }
       $timer=[Diagnostics.Stopwatch]::StartNew()
       $reply=Invoke-RestMethod -Uri "http://127.0.0.1:$($Config.port)/v1/chat/completions" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 10) -TimeoutSec 600
@@ -300,15 +306,15 @@ function Measure-Profile($Config) {
       $completion=Optional-Field $usage 'completion_tokens'
       $endToEnd=if ($null -ne $completion -and $timer.Elapsed.TotalSeconds -gt 0) { [math]::Round(([double]$completion/$timer.Elapsed.TotalSeconds),2) } else { $null }
       $content=[string]$reply.choices[0].message.content
-      $correct=(($content.Trim() -replace '\s+',' ') -eq $work.expected)
+      $correct=(($content.Trim() -replace '\s+',' ') -eq $expectedAnswer)
       $os=Get-CimInstance Win32_OperatingSystem
-      $row=[pscustomobject]@{workload=$work.name;run=$i;warmup=($i -eq 0);seconds=[math]::Round($timer.Elapsed.TotalSeconds,3);correct=$correct;prompt_tokens=(Optional-Field $usage 'prompt_tokens');completion_tokens=$completion;completion_tokens_per_wall_second=$endToEnd;prefill_tps=(Optional-Field $timings 'prompt_per_second');decode_tps=(Optional-Field $timings 'predicted_per_second');free_ram_gib=[math]::Round(([double]$os.FreePhysicalMemory/1MB),2);cache_disabled=($Config.backend -eq 'Vulkan')}
+      $row=[pscustomobject]@{workload=$work.name;run=$i;warmup=($i -eq 0);seconds=[math]::Round($timer.Elapsed.TotalSeconds,3);correct=$correct;prompt_tokens=(Optional-Field $usage 'prompt_tokens');completion_tokens=$completion;completion_tokens_per_wall_second=$endToEnd;prefill_tps=(Optional-Field $timings 'prompt_per_second');decode_tps=(Optional-Field $timings 'predicted_per_second');free_ram_gib=[math]::Round(([double]$os.FreePhysicalMemory/1MB),2);cache_disabled=($Config.backend -eq 'Vulkan');unique_prefill=($work.name -eq 'prefill')}
       $rows+= $row
       Say ("{0} {1}/3 | {2}s | correct={3} | prefill={4} t/s | decode={5} t/s | free RAM={6} GiB" -f $work.name,$i,$row.seconds,$correct,$row.prefill_tps,$row.decode_tps,$row.free_ram_gib)
     }
   }
   $file=Join-Path $Root "logs\qualification-$(Get-Date -Format yyyyMMddHHmmssfff).json"
-  Write-Json $file @{release=$Config.release;backend=$Config.backend;model=$Config.model;revision=$Config.revision;args=$Config.args;rows=$rows;note='Warmup excluded from comparison. Missing server timings are null; free RAM is sampled after request, not peak. Cache control set on Vulkan only.'}
+  Write-Json $file @{release=$Config.release;backend=$Config.backend;model=$Config.model;revision=$Config.revision;args=$Config.args;rows=$rows;note='Warmup excluded from comparison. Missing server timings are null; free RAM is sampled after request, not peak. Cache control set on Vulkan only. Long prefill uses a unique leading code on each request; server cache internals are not asserted.'}
   $rows | Format-Table -AutoSize | Out-Host
   Say "Evidence: $file"
   if (@($rows | Where-Object { !$_.warmup -and !$_.correct }).Count) { throw 'Qualification failed correctness; preserve baseline.' }
@@ -336,6 +342,8 @@ function Test-AgentRead($Config) {
     $ompOut=Join-Path $scratch 'omp.out.jsonl'; $ompErr=Join-Path $scratch 'omp.err.log'
     $ompArgs=@('--model',"lm-studio/$id",'--no-session','--no-tools','--tools','read','--max-time','5m','--mode','json','-p','"Use the read tool on fixture.txt. Return exactly the contents of that file, no other text."')
     $op=Start-Process -FilePath $Config.omp -ArgumentList $ompArgs -WorkingDirectory $scratch -RedirectStandardOutput $ompOut -RedirectStandardError $ompErr -PassThru
+    # Retain the native process handle so ExitCode remains available after exit.
+    $null=$op.Handle
     $socketRoute=$false
     $deadline=(Get-Date).AddMinutes(6)
     try {
@@ -360,6 +368,7 @@ function Test-AgentRead($Config) {
         $op.Refresh()
       }
       if (!$op.HasExited) { throw 'OMP tool test exceeded six-minute process deadline' }
+      $op.WaitForExit()
       $code=$op.ExitCode
     } finally {
       if (!$op.HasExited) { & taskkill.exe /PID $op.Id /T /F | Out-Host }
@@ -368,7 +377,9 @@ function Test-AgentRead($Config) {
     $events=@(foreach ($line in $lines) { try { $line | ConvertFrom-Json -ErrorAction Stop } catch {} })
     $ends=@($events | Where-Object { (Optional-Field $_ 'type') -eq 'tool_execution_end' })
     $readOk=@($ends | Where-Object { (Optional-Field $_ 'toolName') -eq 'read' -and (Optional-Field $_ 'isError') -eq $false }).Count -gt 0
-    $other=@($ends | Where-Object { (Optional-Field $_ 'toolName') -ne 'read' }).Count
+    $otherEvents=@($ends | Where-Object { (Optional-Field $_ 'toolName') -ne 'read' })
+    $other=$otherEvents.Count
+    $otherNames=@($otherEvents | ForEach-Object { Optional-Field $_ 'toolName' } | Sort-Object -Unique)
     $answers=@(foreach ($ev in $events) {
       if ((Optional-Field $ev 'type') -eq 'message_end') {
         $msg=Optional-Field $ev 'message'
@@ -389,11 +400,11 @@ function Test-AgentRead($Config) {
         try { if ($reader.ReadToEnd() -match '(?i)POST[^\r\n]*/(?:v1/)?chat/completions') { $route=$true } } finally { $reader.Dispose() }
       } finally { $stream.Dispose() }
     }
-    $ok=($code -eq 0 -and $readOk -and !$other -and $answerOk -and ($socketRoute -or $route))
+    $ok=($null -ne $code -and $code -eq 0 -and $readOk -and !$other -and $answerOk -and ($socketRoute -or $route))
     $report=Join-Path $Root "logs\omp-read-$(Get-Date -Format yyyyMMddHHmmssfff).json"
-    Write-Json $report @{release=$Config.release;exit_code=$code;read_success=$readOk;unexpected_tools=$other;answer_correct=$answerOk;local_request_log_observed=$route;local_omp_socket_observed=$socketRoute;passed=$ok}
-    Say "OMP read test: passed=$ok; read=$readOk; answer=$answerOk; local socket=$socketRoute; local POST log=$route; evidence=$report"
-    if (!$ok) { throw 'OMP read qualification failed or local route not observed; do not enable unrestricted tools.' }
+    Write-Json $report @{release=$Config.release;exit_code=$code;read_success=$readOk;unexpected_tools=$other;unexpected_tool_names=$otherNames;answer_correct=$answerOk;local_request_log_observed=$route;local_omp_socket_observed=$socketRoute;passed=$ok}
+    Say "OMP read test: passed=$ok; exit=$code; unexpected tools=$other; read=$readOk; answer=$answerOk; local socket=$socketRoute; local POST log=$route; evidence=$report"
+    if (!$ok) { throw "OMP read qualification failed (exit=$code; unexpected tools=$other; read=$readOk; answer=$answerOk; route=$($socketRoute -or $route)); do not enable unrestricted tools. Inspect $report." }
   } finally { $env:LM_STUDIO_BASE_URL=$old }
 }
 function Replace-Option($Config,[string]$Flag,[string]$Value) {
