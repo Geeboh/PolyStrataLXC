@@ -4,6 +4,12 @@ Operator-reported evidence: the Vulkan Aggressive IQ3_XS pilot successfully down
 
 Operator-reported hardware qualification: six measured workload runs correct; median reported decode 37.79 tokens/s, median long-prompt prefill 306.52 tokens/s (1838 prompt tokens); minimum sampled free RAM 0.73 GiB. Do not increase context before establishing a safe memory margin. Restricted OMP read and nonce answer succeeded but local POST evidence was absent; tool qualification remains incomplete. First thread trial exposed a port teardown race, and the active receipt remains the recovery source.
 
+## Native Windows HIP hardware evidence
+
+Operator-reported native RX 6800 XT trial: pinned Strata compiled the native HIP engine, reused the verified Aggressive IQ3_XS GGUF, prepared the Qwen4 tokenizer and served a valid completion. Six measured workload runs were correct. Reported median decode 89.9 t/s (peak 98.2); minimum sampled free RAM 12.51 GiB. First long prompt reported 772.5 t/s; subsequent identical long prompts appear cached and are not comparable to Vulkan uncached prefill. Completion token counts differ between backends. OMP read, exact answer and verified loopback socket observed, but overall gate failed; inspect exit_code and unexpected_tools in the existing evidence before changing tool permissions. Candidate shutdown and unchanged baseline restoration succeeded. No HIP promotion yet.
+
+The next benchmark uses unique leading prefill nonces and labels its cache assumptions. The OMP gate retains the native process handle, requires a known zero exit code, and prints every gate result and unexpected tool names in the receipt. Do not treat the gate as passed until retested.
+
 ## Recover a stopped baseline
 
 From the windows directory:
