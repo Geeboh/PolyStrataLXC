@@ -10,6 +10,19 @@ Operator-reported native RX 6800 XT trial: pinned Strata compiled the native HIP
 
 The next benchmark uses unique leading prefill nonces and labels its cache assumptions. The OMP gate retains the native process handle, requires a known zero exit code, and prints every gate result and unexpected tool names in the receipt. Do not treat the gate as passed until retested.
 
+
+Follow-up operator evidence confirmed `exit_code: null`, zero unexpected tools, successful read and exact answer, and observed local OMP socket. The other tool gates passed; the exit-code gate must still be retested with a known zero. The updated script now retains the process handle and waits for exit.
+
+Retest the same already built HIP runtime without calling upstream setup or downloading a model:
+
+```powershell
+git pull --ff-only
+.\polystrata.ps1 -Action SelfTest
+.\polystrata.ps1 -Action Install -Backend HIP -Model Aggressive -ConfirmThirdParty -Trial -ReusePrepared
+```
+
+This explicit mode requires the pinned tracked source checkout, local engine and venv, matching generated config and prior six-correct inference receipt with the same arguments, and SHA-256 verification of the existing SSD GGUF. It refuses reuse before stopping Vulkan if any preflight evidence is missing. Local compiled binaries are not independently cryptographically authenticated by the historical receipt. No automatic promotion; successful tools and benchmark results produce a trial receipt and restore Vulkan.
+
 ## Recover a stopped baseline
 
 From the windows directory:
