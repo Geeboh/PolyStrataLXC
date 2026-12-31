@@ -1,7 +1,7 @@
 # PolyStrataWindows candidate. Windows PowerShell 5.1+; no elevation.
 [CmdletBinding()]
 param(
-  [ValidateSet('Install','Start','Stop','Rollback','Benchmark','Agent','Status','Verify','SelfTest')][string]$Action='Install',
+  [ValidateSet('Install','Start','Stop','Rollback','Benchmark','Qualify','Tools','Tune','Agent','Status','Verify','SelfTest')][string]$Action='Install',
   [ValidateSet('Auto','HIP','Vulkan')][string]$Backend='Auto',
   [ValidateSet('Baseline','Aggressive','Obliterated')][string]$Model='Baseline',
   [ValidateSet("8192","16384","32768","65536","131072")][int]$Context=8192,
@@ -12,7 +12,8 @@ param(
   [string]$Vault='X:\PolyStrataVault',
   [switch]$ConfirmThirdParty,
   [switch]$SkipOmp,
-  [switch]$EnableTools
+  [switch]$EnableTools,
+  [switch]$Trial
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -26,6 +27,7 @@ $LlamaHash='b1c734dc22d56592f142b4632a7d6d7e8ad6f9c597006472ff2661998d2c9d17'
 function Say([string]$Message) { Write-Host "[$(Get-Date -Format HH:mm:ss)] $Message" }
 function Check-Hash([string]$Path,[string]$Expected) {
   if ($Expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Missing SHA-256' }
+  Say "Verifying SHA-256: $([IO.Path]::GetFileName($Path)) (large files can take minutes)"
   if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Expected) { throw "SHA-256 mismatch: $Path" }
 }
 function Read-Json([string]$Path) {
@@ -132,6 +134,7 @@ function Get-Model($Lock,[string]$Destination) {
     $name=[IO.Path]::GetFileName($f.path)
     $dst=Join-Path $Destination $name; $src=Join-Path $archive $name
     $url="https://huggingface.co/$($Lock.repo)/resolve/$($Lock.revision)/$($f.path)"
+    if ($Trial -and (Test-Path -LiteralPath $dst) -and (Test-Path -LiteralPath $src)) { Check-Hash $dst $f.sha256; continue }
     Fetch-Verified $url $src $f.sha256 $f.size
     if (!(Test-Path -LiteralPath $dst)) {
       Say "Copying verified archive to SSD: $name"
@@ -249,6 +252,106 @@ function Invoke-Agent($Config,[switch]$Smoke) {
     }
   } finally { $env:LM_STUDIO_BASE_URL=$old }
 }
+function Optional-Field($Object,[string]$Name) {
+  if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { return $Object.PSObject.Properties[$Name].Value }
+}
+function Measure-Profile($Config) {
+  $id=Probe $Config
+  $rows=@()
+  $prefill=('A synthetic blue notebook contains a numbered line. '*200)
+  $expected=(1..64) -join ' '
+  $workloads=@(
+    @{name='decode';prompt='Write the integers 1 through 64 separated by single spaces. No other text.';expected=$expected;max=512},
+    @{name='prefill';prompt=("Remember the code ALPHA731. "+$prefill+" Return exactly the remembered code.");expected='ALPHA731';max=128}
+  )
+  foreach ($work in $workloads) {
+    foreach ($i in 0..3) {
+      Assert-ManagedListener $Config
+      $body=@{model=$id;messages=@(@{role='user';content=$work.prompt});temperature=0;max_tokens=$work.max;stream=$false}
+      if ($Config.backend -eq 'Vulkan') { $body.cache_prompt=$false; $body.timings_per_token=$true; $body.chat_template_kwargs=@{enable_thinking=$false} }
+      $timer=[Diagnostics.Stopwatch]::StartNew()
+      $reply=Invoke-RestMethod -Uri "http://127.0.0.1:$($Config.port)/v1/chat/completions" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 10) -TimeoutSec 600
+      $timer.Stop()
+      $usage=Optional-Field $reply 'usage'; $timings=Optional-Field $reply 'timings'
+      $completion=Optional-Field $usage 'completion_tokens'
+      $endToEnd=if ($null -ne $completion -and $timer.Elapsed.TotalSeconds -gt 0) { [math]::Round(([double]$completion/$timer.Elapsed.TotalSeconds),2) } else { $null }
+      $content=[string]$reply.choices[0].message.content
+      $correct=(($content.Trim() -replace '\s+',' ') -eq $work.expected)
+      $os=Get-CimInstance Win32_OperatingSystem
+      $row=[pscustomobject]@{workload=$work.name;run=$i;warmup=($i -eq 0);seconds=[math]::Round($timer.Elapsed.TotalSeconds,3);correct=$correct;prompt_tokens=(Optional-Field $usage 'prompt_tokens');completion_tokens=$completion;completion_tokens_per_wall_second=$endToEnd;prefill_tps=(Optional-Field $timings 'prompt_per_second');decode_tps=(Optional-Field $timings 'predicted_per_second');free_ram_gib=[math]::Round(([double]$os.FreePhysicalMemory/1MB),2);cache_disabled=($Config.backend -eq 'Vulkan')}
+      $rows+= $row
+      Say ("{0} {1}/3 | {2}s | correct={3} | prefill={4} t/s | decode={5} t/s | free RAM={6} GiB" -f $work.name,$i,$row.seconds,$correct,$row.prefill_tps,$row.decode_tps,$row.free_ram_gib)
+    }
+  }
+  $file=Join-Path $Root "logs\qualification-$(Get-Date -Format yyyyMMddHHmmssfff).json"
+  Write-Json $file @{release=$Config.release;backend=$Config.backend;model=$Config.model;revision=$Config.revision;args=$Config.args;rows=$rows;note='Warmup excluded from comparison. Missing server timings are null; free RAM is sampled after request, not peak. Cache control set on Vulkan only.'}
+  $rows | Format-Table -AutoSize | Out-Host
+  Say "Evidence: $file"
+  if (@($rows | Where-Object { !$_.warmup -and !$_.correct }).Count) { throw 'Qualification failed correctness; preserve baseline.' }
+}
+function Test-AgentRead($Config) {
+  if (!$Config.omp) { throw 'No OMP installed' }
+  $id=Probe $Config
+  $agentDir=if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.omp\agent' }
+  $providerFile=Join-Path $agentDir 'models.yml'
+  if ((Test-Path -LiteralPath $providerFile) -and (Get-Content -LiteralPath $providerFile -Raw) -match '(?i)lm-studio') { throw 'Existing lm-studio provider override: review before using OMP.' }
+  $help=(& $Config.omp launch --help | Out-String)
+  if ($LASTEXITCODE -ne 0 -or $help -notmatch '--no-tools' -or $help -notmatch '--tools' -or $help -notmatch '--max-time') { throw 'Installed OMP does not advertise required restricted tool flags' }
+  $scratch=Join-Path $Root ('omp-read-test-'+[guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $scratch | Out-Null
+  $nonce='PSW_'+[guid]::NewGuid().ToString('N')
+  [IO.File]::WriteAllText((Join-Path $scratch 'fixture.txt'),$nonce,[Text.UTF8Encoding]::new($false))
+  $old=$env:LM_STUDIO_BASE_URL
+  try {
+    $env:LM_STUDIO_BASE_URL="http://127.0.0.1:$($Config.port)/v1"
+    $run=Read-Json $running
+    $offsets=@{}
+    foreach ($logPath in @($run.stdout,$run.stderr)) { if (Test-Path -LiteralPath $logPath) { $offsets[$logPath]=(Get-Item -LiteralPath $logPath).Length } }
+    Push-Location $scratch
+    try {
+      Say 'OMP read-only qualification: one synthetic file; max five minutes'
+      $lines=@(& $Config.omp --model "lm-studio/$id" --no-session --no-tools --tools read --max-time 5m --mode json -p 'Use the read tool on fixture.txt. Return exactly the contents of that file, no other text.')
+      $code=$LASTEXITCODE
+    } finally { Pop-Location }
+    $events=@(foreach ($line in $lines) { try { $line | ConvertFrom-Json -ErrorAction Stop } catch {} })
+    $ends=@($events | Where-Object { (Optional-Field $_ 'type') -eq 'tool_execution_end' })
+    $readOk=@($ends | Where-Object { (Optional-Field $_ 'toolName') -eq 'read' -and (Optional-Field $_ 'isError') -eq $false }).Count -gt 0
+    $other=@($ends | Where-Object { (Optional-Field $_ 'toolName') -ne 'read' }).Count
+    $answers=@(foreach ($ev in $events) {
+      if ((Optional-Field $ev 'type') -eq 'message_end') {
+        $msg=Optional-Field $ev 'message'
+        if ((Optional-Field $msg 'role') -eq 'assistant') {
+          foreach ($part in @(Optional-Field $msg 'content')) { if ((Optional-Field $part 'type') -eq 'text') { Optional-Field $part 'text' } }
+        }
+      }
+    })
+    $answerOk=($answers.Count -gt 0 -and ([string]$answers[-1]).Trim() -eq $nonce)
+    Start-Sleep -Seconds 2
+    Assert-ManagedListener $Config
+    $route=$false
+    foreach ($logPath in $offsets.Keys) {
+      $stream=[IO.File]::Open($logPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+      try {
+        $null=$stream.Seek([long]$offsets[$logPath],[IO.SeekOrigin]::Begin)
+        $reader=[IO.StreamReader]::new($stream)
+        try { if ($reader.ReadToEnd() -match '(?i)POST[^
+]*/(?:v1/)?chat/completions') { $route=$true } } finally { $reader.Dispose() }
+      } finally { $stream.Dispose() }
+    }
+    $ok=($code -eq 0 -and $readOk -and !$other -and $answerOk -and $route)
+    $report=Join-Path $Root "logs\omp-read-$(Get-Date -Format yyyyMMddHHmmssfff).json"
+    Write-Json $report @{release=$Config.release;exit_code=$code;read_success=$readOk;unexpected_tools=$other;answer_correct=$answerOk;local_request_log_observed=$route;passed=$ok}
+    Say "OMP read test: passed=$ok; read=$readOk; answer=$answerOk; local POST observed=$route; evidence=$report"
+    if (!$ok) { throw 'OMP read qualification failed or local request log not observed; do not enable unrestricted tools.' }
+  } finally { $env:LM_STUDIO_BASE_URL=$old }
+}
+function Replace-Option($Config,[string]$Flag,[string]$Value) {
+  $a=@($Config.args); $index=-1
+  for ($j=0;$j -lt $a.Count;$j++) { if ($a[$j] -eq $Flag) { $index=$j; break } }
+  if ($index -lt 0 -or $index+1 -ge $a.Count) { throw "Missing runtime option $Flag" }
+  $a[$index+1]=$Value; $Config.args=$a
+}
+
 function Self-Test {
   $spec=Profile Baseline
   $lock=[pscustomobject]@{repo=$spec.repo;revision=('a'*40);files=@(
@@ -278,7 +381,14 @@ function Self-Test {
     try { $null=Remaining-Bytes $large $bad } catch { $rejected=$true }
     if (!$rejected) { throw 'Invalid partial size accepted' }
   }
-  Say 'SelfTest passed (model lock and Int64 capacity arithmetic)'
+  $fixture=[pscustomobject]@{args=@('-m','file.gguf','-t','8','-c','8192')}
+  Replace-Option $fixture '-t' '6'
+  if (($fixture.args -join ' ') -ne '-m file.gguf -t 6 -c 8192') { throw 'Trial option replacement regression' }
+  $rejected=$false
+  try { Replace-Option $fixture '--missing' '1' } catch { $rejected=$true }
+  if (!$rejected) { throw 'Missing runtime option accepted' }
+  if ($null -ne (Optional-Field ([pscustomobject]@{actual=1}) 'missing')) { throw 'Optional timing field regression' }
+  Say 'SelfTest passed (model lock, Int64 capacity arithmetic, trial option handling)'
 }
 if ($Action -eq 'SelfTest') { Self-Test; return }
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) { throw 'Native 64-bit Windows required' }
@@ -292,7 +402,25 @@ $savedEnv=@{}
 foreach ($name in @('TEMP','TMP','HF_HOME','PIP_CACHE_DIR','STRATA_RAM_KEEP_GIB','PYTHONUTF8')) { $savedEnv[$name]=[Environment]::GetEnvironmentVariable($name,'Process') }
 $env:TEMP=Join-Path $Root 'cache'; $env:TMP=$env:TEMP
 $env:HF_HOME=Join-Path $Root 'cache\hf'; $env:PIP_CACHE_DIR=Join-Path $Root 'cache\pip'
+$restore=$null
 try {
+  if ($Trial -and $Action -ne 'Install') { throw '-Trial is only for Install' }
+  if ($Action -eq 'Tune' -or $Trial) {
+    $baseline=(Read-Json $active).current
+    Assert-ManagedListener $baseline
+    if ($Trial -and $Model -ne $baseline.model) { throw 'Trial must use the active model' }
+    if ($Trial -and $Backend -eq 'HIP') {
+      if (!(Get-Command git.exe -ErrorAction SilentlyContinue) -or !(Get-Command python.exe -ErrorAction SilentlyContinue)) { throw 'HIP requires existing Git and 64-bit Python 3.10+. Baseline was not stopped.' }
+      Native 'python.exe' @('-c','import sys; assert sys.version_info >= (3,10) and sys.maxsize > 2**32')
+      Need-Space $Root 12GB 10GB
+    }
+    if ($Trial) { $trialLock=Read-Json (Join-Path $Vault "$Model.lock.json"); Validate-ModelLock $trialLock (Profile $Model); if ($trialLock.revision -ne $baseline.revision) { throw 'Trial model revision differs from active model' } }
+    if ($Action -eq 'Tune' -and $baseline.backend -ne 'Vulkan') { throw 'Tune currently supports the Vulkan baseline' }
+    if ($Action -eq 'Tune' -and ($PSBoundParameters.ContainsKey('Threads') -eq $PSBoundParameters.ContainsKey('Context'))) { throw 'Specify exactly one of -Threads or -Context for a controlled trial' }
+    if ($Action -eq 'Tune' -and $PSBoundParameters.ContainsKey('CpuMoe')) { throw 'Explicit MoE placement trials are deferred until baseline metrics are recorded' }
+    Stop-Managed
+    $restore=$baseline
+  }
   switch ($Action) {
     Install {
       if (Test-Path -LiteralPath $running) { throw 'Stop the managed server before staging an install.' }
@@ -321,6 +449,7 @@ try {
       if (Test-Path -LiteralPath $receipt) {
         $config=Read-Json $receipt
         $null=Launch $config
+        if ($Trial) { Measure-Profile $config; if ($config.omp) { Test-AgentRead $config }; break }
         try {
           if ($config.omp) { Invoke-Agent $config -Smoke }
           $previous=$null
@@ -370,6 +499,7 @@ try {
       $id=Launch $config
       try {
         $config['id']=$id
+        if ($Trial) { Measure-Profile $config; if (!$SkipOmp) { Test-AgentRead $config }; Write-Json (Join-Path $stage 'trial.json') $config; break }
         if (!$SkipOmp) { Invoke-Agent $config -Smoke }
         $previous=$null
         if (Test-Path -LiteralPath $active) { $previous=(Read-Json $active).current }
@@ -398,6 +528,16 @@ try {
       foreach ($f in $lock.files) { Check-Hash (Join-Path (Split-Path -Parent $a.first) ([IO.Path]::GetFileName($f.path))) $f.sha256 }
       Say 'Active GGUF hashes match pinned metadata.'
     }
+    Qualify { Measure-Profile (Read-Json $active).current }
+    Tools { Test-AgentRead (Read-Json $active).current }
+    Tune {
+      $candidate=$restore | ConvertTo-Json -Depth 15 | ConvertFrom-Json
+      $candidate.release=$restore.release+'-trial-'+(Get-Date -Format yyyyMMddHHmmssfff)
+      if ($PSBoundParameters.ContainsKey('Threads')) { Replace-Option $candidate '-t' "$Threads"; $candidate.threads=$Threads }
+      if ($PSBoundParameters.ContainsKey('Context')) { Replace-Option $candidate '-c' "$Context"; $candidate.context=$Context }
+      $null=Launch $candidate
+      Measure-Profile $candidate
+    }
     Benchmark {
       $a=(Read-Json $active).current; $id=Probe $a
       $rows=@()
@@ -412,4 +552,11 @@ try {
       Write-Json (Join-Path $Root "logs\benchmark-$(Get-Date -Format yyyyMMddHHmmssfff).json") @{release=$a.release;measure='end-to-end latency; not decode throughput';runs=$rows}
     }
   }
-} finally { foreach ($name in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($name,$savedEnv[$name],'Process') }; $mutex.Dispose() }
+} finally {
+  try { if ($null -ne $restore) {
+    Say 'Restoring the unchanged active baseline'
+    if (Test-Path -LiteralPath $running) { Stop-Managed }
+    $null=Launch $restore
+    Say 'Baseline restored'
+  } } finally { foreach ($name in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($name,$savedEnv[$name],'Process') }; $mutex.Dispose() }
+}
