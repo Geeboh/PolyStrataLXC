@@ -145,9 +145,26 @@ function Get-Model($Lock,[string]$Destination) {
   }
   Join-Path $Destination ([IO.Path]::GetFileName($Lock.files[0].path))
 }
+function Select-TrialPort([int]$BaselinePort,[int]$RequestedPort,[bool]$Explicit) {
+  if ($Explicit -and $RequestedPort -ne $BaselinePort) { return $RequestedPort }
+  if ($BaselinePort -lt 65535) { return ($BaselinePort+1) }
+  return ($BaselinePort-1)
+}
 function Assert-PortFree([int]$Number) {
-  $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Number)
-  try { $listener.Start() } catch { throw "Port $Number is occupied; stop its owner yourself or choose another port." } finally { $listener.Stop() }
+  # TCP teardown is asynchronous on Windows. A failed bind without a listener
+  # can be TIME_WAIT rather than an unrelated running process.
+  $deadline=(Get-Date).AddSeconds(300)
+  do {
+    $owners=@(Get-NetTCPConnection -State Listen -LocalPort $Number -ErrorAction SilentlyContinue)
+    if ($owners.Count) { throw "Port $Number has a listening process (PID $($owners.OwningProcess -join ',')); refusing to stop it." }
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Number)
+    $available=$false
+    try { $listener.Start(); $available=$true } catch { $available=$false } finally { $listener.Stop() }
+    if ($available) { return }
+    Say "Port $Number is not yet bindable (no listener); waiting for Windows TCP release"
+    Start-Sleep -Seconds 5
+  } while ((Get-Date) -lt $deadline)
+  throw "Port $Number is not bindable after 300 seconds. Active receipt is preserved; retry Start later."
 }
 function Stop-Managed {
   if (!(Test-Path -LiteralPath $running)) { return }
@@ -157,8 +174,15 @@ function Stop-Managed {
     if ($p.StartTime.ToUniversalTime().Ticks.ToString() -ne [string]$r.started -or $p.Path -ne $r.exe) { throw 'PID reused or process identity unknown; refusing to stop it.' }
     & taskkill.exe /PID $p.Id /T /F | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Managed stop failed' }
+    if (!$p.WaitForExit(30000)) { throw 'Managed process did not exit; running receipt retained.' }
   }
-  Remove-Item -LiteralPath $running
+  $deadline=(Get-Date).AddSeconds(30)
+  do {
+    $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $r.port -ErrorAction SilentlyContinue)
+    if (!$listeners.Count) { Remove-Item -LiteralPath $running; return }
+    Start-Sleep -Seconds 1
+  } while ((Get-Date) -lt $deadline)
+  throw "Listener still present on port $($r.port); running receipt retained for inspection. No unrelated PID terminated."
 }
 function Invoke-Chat($Config,[string]$Id,[string]$Prompt,[int]$MaxTokens=128) {
   $body=@{model=$Id;messages=@(@{role='user';content=$Prompt});temperature=0;max_tokens=$MaxTokens;stream=$false} | ConvertTo-Json -Depth 8
@@ -307,12 +331,40 @@ function Test-AgentRead($Config) {
     $run=Read-Json $running
     $offsets=@{}
     foreach ($logPath in @($run.stdout,$run.stderr)) { if (Test-Path -LiteralPath $logPath) { $offsets[$logPath]=(Get-Item -LiteralPath $logPath).Length } }
-    Push-Location $scratch
+    Say 'OMP read-only qualification: one synthetic file; max five minutes'
+    if ($id -notmatch '^[A-Za-z0-9_./:-]+$') { throw 'Unexpected model ID for restricted tool test' }
+    $ompOut=Join-Path $scratch 'omp.out.jsonl'; $ompErr=Join-Path $scratch 'omp.err.log'
+    $ompArgs=@('--model',"lm-studio/$id",'--no-session','--no-tools','--tools','read','--max-time','5m','--mode','json','-p','"Use the read tool on fixture.txt. Return exactly the contents of that file, no other text."')
+    $op=Start-Process -FilePath $Config.omp -ArgumentList $ompArgs -WorkingDirectory $scratch -RedirectStandardOutput $ompOut -RedirectStandardError $ompErr -PassThru
+    $socketRoute=$false
+    $deadline=(Get-Date).AddMinutes(6)
     try {
-      Say 'OMP read-only qualification: one synthetic file; max five minutes'
-      $lines=@(& $Config.omp --model "lm-studio/$id" --no-session --no-tools --tools read --max-time 5m --mode json -p 'Use the read tool on fixture.txt. Return exactly the contents of that file, no other text.')
-      $code=$LASTEXITCODE
-    } finally { Pop-Location }
+      while (!$op.HasExited -and (Get-Date) -lt $deadline) {
+        if (!$socketRoute) {
+          $peers=@(Get-NetTCPConnection -RemotePort $Config.port -State Established -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -in @('127.0.0.1','::ffff:127.0.0.1') })
+          if ($peers.Count) {
+            $allowed=@([int]$op.Id)
+            $procs=@(Get-CimInstance Win32_Process)
+            for ($depth=0;$depth -lt 5;$depth++) {
+              $allowed+=@($procs | Where-Object { $allowed -contains [int]$_.ParentProcessId } | ForEach-Object { [int]$_.ProcessId })
+              $allowed=@($allowed | Select-Object -Unique)
+            }
+            if (@($peers | Where-Object { $allowed -contains [int]$_.OwningProcess }).Count) {
+              Assert-ManagedListener $Config
+              $socketRoute=$true
+              Say 'Observed restricted OMP process connected to the managed loopback server'
+            }
+          }
+        }
+        Start-Sleep -Milliseconds 250
+        $op.Refresh()
+      }
+      if (!$op.HasExited) { throw 'OMP tool test exceeded six-minute process deadline' }
+      $code=$op.ExitCode
+    } finally {
+      if (!$op.HasExited) { & taskkill.exe /PID $op.Id /T /F | Out-Host }
+    }
+    $lines=@(Get-Content -LiteralPath $ompOut)
     $events=@(foreach ($line in $lines) { try { $line | ConvertFrom-Json -ErrorAction Stop } catch {} })
     $ends=@($events | Where-Object { (Optional-Field $_ 'type') -eq 'tool_execution_end' })
     $readOk=@($ends | Where-Object { (Optional-Field $_ 'toolName') -eq 'read' -and (Optional-Field $_ 'isError') -eq $false }).Count -gt 0
@@ -334,15 +386,14 @@ function Test-AgentRead($Config) {
       try {
         $null=$stream.Seek([long]$offsets[$logPath],[IO.SeekOrigin]::Begin)
         $reader=[IO.StreamReader]::new($stream)
-        try { if ($reader.ReadToEnd() -match '(?i)POST[^
-]*/(?:v1/)?chat/completions') { $route=$true } } finally { $reader.Dispose() }
+        try { if ($reader.ReadToEnd() -match '(?i)POST[^\r\n]*/(?:v1/)?chat/completions') { $route=$true } } finally { $reader.Dispose() }
       } finally { $stream.Dispose() }
     }
-    $ok=($code -eq 0 -and $readOk -and !$other -and $answerOk -and $route)
+    $ok=($code -eq 0 -and $readOk -and !$other -and $answerOk -and ($socketRoute -or $route))
     $report=Join-Path $Root "logs\omp-read-$(Get-Date -Format yyyyMMddHHmmssfff).json"
-    Write-Json $report @{release=$Config.release;exit_code=$code;read_success=$readOk;unexpected_tools=$other;answer_correct=$answerOk;local_request_log_observed=$route;passed=$ok}
-    Say "OMP read test: passed=$ok; read=$readOk; answer=$answerOk; local POST observed=$route; evidence=$report"
-    if (!$ok) { throw 'OMP read qualification failed or local request log not observed; do not enable unrestricted tools.' }
+    Write-Json $report @{release=$Config.release;exit_code=$code;read_success=$readOk;unexpected_tools=$other;answer_correct=$answerOk;local_request_log_observed=$route;local_omp_socket_observed=$socketRoute;passed=$ok}
+    Say "OMP read test: passed=$ok; read=$readOk; answer=$answerOk; local socket=$socketRoute; local POST log=$route; evidence=$report"
+    if (!$ok) { throw 'OMP read qualification failed or local route not observed; do not enable unrestricted tools.' }
   } finally { $env:LM_STUDIO_BASE_URL=$old }
 }
 function Replace-Option($Config,[string]$Flag,[string]$Value) {
@@ -353,6 +404,7 @@ function Replace-Option($Config,[string]$Flag,[string]$Value) {
 }
 
 function Self-Test {
+  if ((Select-TrialPort 8095 8095 $false) -ne 8096 -or (Select-TrialPort 8095 8095 $true) -ne 8096 -or (Select-TrialPort 65535 65535 $true) -ne 65534 -or (Select-TrialPort 8095 8100 $true) -ne 8100) { throw 'Trial port selection regression' }
   $spec=Profile Baseline
   $lock=[pscustomobject]@{repo=$spec.repo;revision=('a'*40);files=@(
     @{path='UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf';sha256=('b'*64);size=10},
@@ -408,6 +460,7 @@ try {
   if ($Action -eq 'Tune' -or $Trial) {
     $baseline=(Read-Json $active).current
     Assert-ManagedListener $baseline
+    if ($Trial -and $Model -ne 'Baseline' -and !$ConfirmThirdParty) { throw 'Trial requires third-party model confirmation before stopping baseline' }
     if ($Trial -and $Model -ne $baseline.model) { throw 'Trial must use the active model' }
     if ($Trial -and $Backend -eq 'HIP') {
       if (!(Get-Command git.exe -ErrorAction SilentlyContinue) -or !(Get-Command python.exe -ErrorAction SilentlyContinue)) { throw 'HIP requires existing Git and 64-bit Python 3.10+. Baseline was not stopped.' }
@@ -418,6 +471,10 @@ try {
     if ($Action -eq 'Tune' -and $baseline.backend -ne 'Vulkan') { throw 'Tune currently supports the Vulkan baseline' }
     if ($Action -eq 'Tune' -and ($PSBoundParameters.ContainsKey('Threads') -eq $PSBoundParameters.ContainsKey('Context'))) { throw 'Specify exactly one of -Threads or -Context for a controlled trial' }
     if ($Action -eq 'Tune' -and $PSBoundParameters.ContainsKey('CpuMoe')) { throw 'Explicit MoE placement trials are deferred until baseline metrics are recorded' }
+    # Use a distinct trial port to avoid baseline TCP teardown blocking the candidate.
+    $Port=Select-TrialPort ([int]$baseline.port) $Port ($PSBoundParameters.ContainsKey('Port'))
+    Assert-PortFree $Port
+    Say "Trial listener port $Port; baseline port $($baseline.port) is reserved for recovery"
     Stop-Managed
     $restore=$baseline
   }
@@ -533,6 +590,7 @@ try {
     Tune {
       $candidate=$restore | ConvertTo-Json -Depth 15 | ConvertFrom-Json
       $candidate.release=$restore.release+'-trial-'+(Get-Date -Format yyyyMMddHHmmssfff)
+      Replace-Option $candidate '--port' "$Port"; $candidate.port=$Port
       if ($PSBoundParameters.ContainsKey('Threads')) { Replace-Option $candidate '-t' "$Threads"; $candidate.threads=$Threads }
       if ($PSBoundParameters.ContainsKey('Context')) { Replace-Option $candidate '-c' "$Context"; $candidate.context=$Context }
       $null=Launch $candidate
