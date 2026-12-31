@@ -45,6 +45,13 @@ function Check-Root([string]$Path) {
     $p=Split-Path -Parent $p
   }
 }
+# Byte counts must use Int64 throughout: Math.Max(0, long) can bind to Int32
+# in Windows PowerShell 5.1 and fail for normal GGUF sizes.
+function Remaining-Bytes([long]$Size,[long]$Partial) {
+  if ($Size -lt 0 -or $Partial -lt 0) { throw 'Negative byte count' }
+  if ($Partial -gt $Size) { throw 'Oversized partial: quarantine manually.' }
+  return [long]($Size-$Partial)
+}
 function Free-Bytes([string]$Path) { [long](Get-PSDrive -Name $Path.Substring(0,1)).Free }
 function Need-Space([string]$Path,[long]$Bytes,[long]$Reserve) {
   if ((Free-Bytes $Path) -lt ($Bytes+$Reserve)) { throw "Insufficient free space on $Path; need $([math]::Ceiling(($Bytes+$Reserve)/1GB)) GiB including reserve." }
@@ -113,9 +120,9 @@ function Get-Model($Lock,[string]$Destination) {
     $dst=Join-Path $Destination $name; $src=Join-Path $archive $name
     if (!(Test-Path -LiteralPath $dst)) { $needed += [long]$f.size }
     if (!(Test-Path -LiteralPath $src)) {
-      $partial=0L
+      [long]$partial=0
       if (Test-Path -LiteralPath "$src.partial") { $partial=(Get-Item -LiteralPath "$src.partial").Length }
-      $archiveNeeded += [math]::Max(0,([long]$f.size-$partial))
+      $archiveNeeded += (Remaining-Bytes ([long]$f.size) $partial)
     }
   }
   $reserve=if ($Backend -eq 'HIP') { 22GB } else { 10GB }
@@ -254,7 +261,24 @@ function Self-Test {
   $lock.files=@(@{path='../escape.gguf';sha256=('b'*64);size=10}); $rejected=$false
   try { Validate-ModelLock $lock $spec } catch { $rejected=$true }
   if (!$rejected) { throw 'Path traversal accepted' }
-  Say 'SelfTest passed (model lock validation only)'
+  # Regression covering a single large GGUF and interrupted downloads.
+  [long]$large=36953195392
+  [long]$partial=8589934592
+  $remain=Remaining-Bytes $large 0
+  if ($remain -isnot [long] -or $remain -ne $large) { throw 'Int64 full download regression' }
+  if ((Remaining-Bytes $large $partial) -ne 28363260800L) { throw 'Int64 partial download regression' }
+  if ((Remaining-Bytes $large $large) -ne 0L) { throw 'Completed partial regression' }
+  if ((Remaining-Bytes 2147483648L 0) -ne 2147483648L) { throw 'Int32 boundary regression' }
+  [long]$total=0
+  $total += (Remaining-Bytes $large 0)
+  $total += (Remaining-Bytes $large $partial)
+  if ($total -ne 65316456192L) { throw 'Aggregate byte count regression' }
+  foreach ($bad in @(-1L,($large+1L))) {
+    $rejected=$false
+    try { $null=Remaining-Bytes $large $bad } catch { $rejected=$true }
+    if (!$rejected) { throw 'Invalid partial size accepted' }
+  }
+  Say 'SelfTest passed (model lock and Int64 capacity arithmetic)'
 }
 if ($Action -eq 'SelfTest') { Self-Test; return }
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitOperatingSystem) { throw 'Native 64-bit Windows required' }
